@@ -22,6 +22,7 @@
 #include "mochi_point_cloud_contact.h"
 #include "mochi_shell.h"
 
+#include <mochi_core/geometry/geometry_utils.h>
 #include <mochi_core/geometry/tetrahedral_mesh.h>
 #include <mochi_core/utils/constants.h>
 #include <mochi_core/utils/debug.h>
@@ -355,6 +356,10 @@ void QueryRimlsCollider(
   if (outNDofs != nullptr) {
     *outNDofs = maxRowSize;
   }
+}
+
+void ExpandBoundsToRimlsSurface(CRimlsCollider const& collider, CBoundingVolume& outBounds) {
+  outBounds.localShape = ExpandShape(outBounds.localShape, collider.params.radius);
 }
 
 void FreezeRimlsContacts(

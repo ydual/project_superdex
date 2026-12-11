@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <mochi_core/geometry/tetrahedral_mesh.h>
 #include <mochi_core/geometry/triangular_mesh.h>
 #include <mochi_core/utils/container_utils.h>
 #include <mochi_physics/mochi_physics.h>
@@ -690,4 +691,83 @@ TEST_F(MochiRimlsSoftBunnyScene, BunnyLandsOnBunny) {
   EXPECT_GT(Centroid(nodesA)[1], Centroid(nodesB)[1]);
   EXPECT_GT(MinHeight(nodesB), -kVoxelSize);
   EXPECT_GT(minDistance, -kMaxPenetration) << "The bunnies passed through each other";
+}
+
+namespace {
+
+// A soft block with an IMLS collider resting on a larger one, which rests on a static plane.
+class MochiRimlsSoftStackScene : public test::MochiSceneTestBase {
+ public:
+  static constexpr real kTimeStep = 0.01_r;
+
+  // A box of the given size divided into cells[0] x cells[1] x cells[2] cubes, with its lowest
+  // corner at corner.
+  Actor* CreateBlock(Int3 cells, Real3 size, Real3 corner) {
+    auto&& [coordinates, connectivity] = UniformCubeTetMeshData(cells, size);
+    SoftActorParams params;
+    params.name = "Block";
+    params.shape = _scene->GetContext()->CreateTetMeshShape(
+        Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+    params.material.density = 1000_r;
+    params.material.type = SoftMaterialType::NeoHookean;
+    params.material.neoHookean.youngsModulus = 1e5_r;
+    params.material.neoHookean.poissonRatio = 0.3_r;
+    params.worldFromLocal.SetTranslation(corner);
+    params.contact.coulombFrictionCoefficient = 0.5_r;
+    ExperimentalSoftActorParams experimentalParams;
+    experimentalParams.colliderType = ColliderType::Sdf;
+    Actor* block = CreateSoftActor(_scene, params, experimentalParams, ErrorAssert{});
+    real const cellSize = Min(Min(size[0] / cells[0], size[1] / cells[1]), size[2] / cells[2]);
+    EnableImlsCollider(block, ImlsColliderParams{.radius = 2.5_r * cellSize}, ErrorAssert{});
+    return block;
+  }
+
+  static real MaxSpeed(Actor const* actor) {
+    real maxSpeed = 0_r;
+    auto const velocities = actor->GetNodeVelocitiesLocal(ErrorAssert{});
+    for (int i = 0; i < isize(velocities); i += 3) {
+      maxSpeed = Max(maxSpeed, Norm(Real3{velocities[i], velocities[i + 1], velocities[i + 2]}));
+    }
+    return maxSpeed;
+  }
+};
+
+} // namespace
+
+// The block lands on the slab and comes to rest, with every Newton solve converging once the contact
+// has settled. The IMLS surface of a block lies up to its support radius outside its nodes: the
+// bounds of the block must contain it, or the broad phase drops the contacts of the pair whenever
+// the bounds part, and the solver never converges.
+TEST_F(MochiRimlsSoftStackScene, StackComesToRest) {
+  RigidActorParams ground;
+  ground.name = "Ground";
+  ground.shape = _scene->GetContext()->CreatePlaneShape(Real3{0_r, 1_r, 0_r}, 0_r, ErrorAssert{});
+  ground.isStatic = true;
+  ground.colliderType = ColliderType::Plane;
+  _scene->CreateRigidActor(ground, ErrorAssert{});
+  Actor* slab =
+      CreateBlock(Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r});
+  // Off the center of the slab, just above it.
+  Actor* block =
+      CreateBlock(Int3{4, 4, 4}, Real3{0.1_r, 0.1_r, 0.1_r}, Real3{-0.08_r, 0.103_r, -0.04_r});
+
+  constexpr int kNumSteps = 100;
+  constexpr int kSettleSteps = 50;
+  for (int i = 0; i < kNumSteps; ++i) {
+    _scene->Step(kTimeStep);
+    if (i >= kSettleSteps) {
+      EXPECT_EQ(block->GetConvergenceStatus(), ConvergenceStatus::Converged) << "step " << i;
+      EXPECT_EQ(slab->GetConvergenceStatus(), ConvergenceStatus::Converged) << "step " << i;
+    }
+  }
+  EXPECT_LT(MaxSpeed(block), 1e-4_r);
+  EXPECT_LT(MaxSpeed(slab), 1e-4_r);
+  // The block rests on the slab, whose top was at 0.101 m: its lowest node is within a few
+  // millimeters of it.
+  real minHeight = std::numeric_limits<real>::infinity();
+  for (Real3 const& node : test::GetWorldNodePositions(*block, kSpaceDim3)) {
+    minHeight = Min(minHeight, node[1]);
+  }
+  EXPECT_GT(minHeight, 0.095_r);
+  EXPECT_LT(minHeight, 0.107_r);
 }

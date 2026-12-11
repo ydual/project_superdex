@@ -162,6 +162,13 @@ struct CRimlsCollider : NoCopy {
   }
 };
 
+/// @brief Expands the bounds of the nodes of an actor to contain its RIMLS surface and the points that
+/// may be in contact with it: their distance is only defined within the support radius of the
+/// vertices, which are nodes. Without it, the broad phase drops the pairs whose bounds part while
+/// their surfaces are within contact distance. The contact padding of the collider is added to
+/// these bounds later. Runs after the bounds of the nodes are updated.
+void ExpandBoundsToRimlsSurface(CRimlsCollider const& collider, CBoundingVolume& outBounds);
+
 /// @brief Sets the RIMLS surface and its hash table to the vertices of the current state, and the
 /// stage-start surface to those of the stage start.
 void UpdateRimlsCollider(

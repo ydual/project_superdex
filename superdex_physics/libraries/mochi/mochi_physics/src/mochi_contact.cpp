@@ -6056,6 +6056,11 @@ void mochi::CollisionDetectionPipeline(entt::registry& reg, CIslandDescendants c
   // The above must complete before collision detection can start.
   sem.Wait();
 
+  // The bounds of the actors with a RIMLS surface, updated above, must contain it.
+  for (auto actors : {descendants.shellActors, descendants.softActors}) {
+    ecs::InvokeForEach(&ExpandBoundsToRimlsSurface, reg, actors);
+  }
+
   UpdateIslandColliderWorldBounds<kTimeStep>(reg, descendants.actors);
 
   ////////////////////////////////////////////////////////////////////////////////
