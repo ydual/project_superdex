@@ -1554,7 +1554,7 @@ void SceneImpl::BackPropagate(Error& error) {
   FindState(stateOld, error);
   MOCHI_ERROR_RETURN(error);
 
-  // Differentiable actors. Currently only rigid, articulated and shell actors are supported.
+  // Differentiable actors. Currently only rigid, articulated, shell and soft actors are supported.
   MOCHI_FILO_STACK_ALLOCATOR(allocator, 100 * sizeof(entt::entity)); // Stack mem for 100 actors
   DynamicArray<entt::entity> actors(&allocator);
   actors.reserve(GetNumActors()); // Conservative
@@ -1562,7 +1562,7 @@ void SceneImpl::BackPropagate(Error& error) {
   ForEachActor([&](Actor* actor) {
     allActorsValid &=
         (actor->GetType() == ActorType::Rigid || actor->GetType() == ActorType::Articulated ||
-         actor->GetType() == ActorType::Shell);
+         actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft);
     if (!allActorsValid) {
       return;
     }
@@ -1570,14 +1570,16 @@ void SceneImpl::BackPropagate(Error& error) {
       actors.push_back(GetEntity(_registry, actor->GetHandle(), ErrorAssert{}));
     }
   });
-  MOCHI_ERROR_IF(!allActorsValid, error, "All actors must be rigid, articulated or shells");
+  MOCHI_ERROR_IF(
+      !allActorsValid, error, "All actors must be rigid, articulated, shell or soft actors");
   MOCHI_ERROR_RETURN(error);
   for (entt::entity const e : actors) {
     MOCHI_ERROR_IF(
-        _registry.all_of<TagShellActor>(e) && ShellUsesFrictionAnchors(_registry, e),
+        (_registry.any_of<TagShellActor, TagSoftActor>(e) &&
+         DeformableUsesFrictionAnchors(_registry, e)),
         error,
-        "Back-propagation through the elasto-plastic friction of shells is not supported yet. Set "
-        "ContactParams::preferElastoPlasticFriction = false on the shell.");
+        "Back-propagation through the elasto-plastic friction of shell and soft actors is not "
+        "supported yet. Set ContactParams::preferElastoPlasticFriction = false on the actor.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
         UsesRimlsFrictionAnchors(_registry, e),
@@ -1586,10 +1588,10 @@ void SceneImpl::BackPropagate(Error& error) {
         "Set ContactParams::preferElastoPlasticFriction = false on the actor.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
-        _registry.all_of<TagShellActor>(e) && ShellUsesRecentering(_registry, e),
+        (_registry.any_of<TagShellActor, TagSoftActor>(e) && UsesRecentering(_registry, e)),
         error,
-        "Back-propagation through the recentering of shells is not supported. Set "
-        "RecenteringParams::useRecentering = false on the shell.");
+        "Back-propagation through the recentering of shell and soft actors is not supported. Set "
+        "RecenteringParams::useRecentering = false on the actor.");
     MOCHI_ERROR_RETURN(error);
   }
 
@@ -1613,7 +1615,8 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
-    ecs::TryInvokeOnEntity(ProjectShellDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Current>, _registry, e);
 
@@ -1652,7 +1655,8 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ShiftDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ShiftDerivedStateGradient, _registry, e);
-    ecs::TryInvokeOnEntity(ShiftShellDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ShiftDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ShiftDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
 
     _registry.get<CDiffStateGrad>(e).value = _registry.get<CDiffContainerState const>(e);
   });
@@ -1677,7 +1681,8 @@ void SceneImpl::BackPropagate(Error& error) {
   ParallelForEach("UpdateAdjointsStep3", actors, 1, [&](entt::entity e) {
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
-    ecs::TryInvokeOnEntity(ProjectShellDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Previous>, _registry, e);
 
@@ -3580,6 +3585,8 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
       articulated::compound::ValidateDifferentiabilitySupport(reg, e, error);
     } else if (actor->GetType() == ActorType::Shell) {
       ValidateShellDifferentiabilitySupport(reg, e, error);
+    } else if (actor->GetType() == ActorType::Soft) {
+      ValidateSoftDifferentiabilitySupport(reg, e, error);
     } else {
       MOCHI_ERROR_SET(error, "Actor type is not differentiable.");
     }
@@ -3604,8 +3611,8 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
     } else if (actor->GetType() == ActorType::Rigid) {
       // Handle rigid actor
       InitDifferentiableRigidActor(reg, e, reg.all_of<TagArticulatedLinkActor>(e));
-    } else if (actor->GetType() == ActorType::Shell) {
-      InitDifferentiableShellActor(reg, e);
+    } else if (actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft) {
+      InitDifferentiableDeformableActor(reg, e);
     } else {
       // Handle articulated actor
       MOCHI_ASSERT(actor->GetType() == ActorType::Articulated);

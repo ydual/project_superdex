@@ -303,42 +303,47 @@ void AccumulateFrictionAnchorAdjoints(entt::registry& reg);
 void PropagateFrictionAnchorAdjoints(entt::registry& reg);
 
 /**************************************************************************
-  Differentiable shell actors
+  Differentiable shell and soft actors
 */
 
 // Checks that a shell actor supports back-propagation.
 void ValidateShellDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
 
-// Emplaces the differentiability components of a shell actor. Its derived state is the previous
-// step's delta of its displacement DoFs, Δx = dt·v.
-void InitDifferentiableShellActor(entt::registry& reg, entt::entity e);
+// Checks that a soft actor supports back-propagation.
+void ValidateSoftDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
 
-// Whether a shell recenters its local frame after each step. Recentering moves the local frame by
-// the displacement of a pivot node, which back-propagation does not account for.
-bool ShellUsesRecentering(entt::registry const& reg, entt::entity e);
+// Emplaces the differentiability components of a shell or soft actor. Its derived state is the
+// previous step's delta of its displacement DoFs, Δx = dt·v.
+void InitDifferentiableDeformableActor(entt::registry& reg, entt::entity e);
 
-// Whether the step of a shell read or produced elasto-plastic friction anchors, which
-// back-propagation does not support for shells yet.
-bool ShellUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
+// Whether a shell or soft actor recenters its local frame after each step. Recentering moves the
+// local frame by the displacement of a pivot node, which back-propagation does not account for.
+bool UsesRecentering(entt::registry const& reg, entt::entity e);
+
+// Whether the step of a shell or soft actor read or produced elasto-plastic friction anchors, which
+// back-propagation does not support for them yet.
+bool DeformableUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
 
 // Whether an actor has elasto-plastic friction anchors on IMLS colliders, which back-propagation
 // does not support: their contact positions are rebased at the end of each step (see
 // RebaseRimlsFrictionAnchors).
 bool UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e);
 
-// [Differentiability] System to project a shell's derived-state gradient to its state gradient.
-// The derived state Δx_k = q_k - q_{k-1} has ∂Δx_k/∂q_k = I.
-MOCHI_FORCE_INLINE void ProjectShellDerivedStateGradient(
-    ecs::Included<TagShellActor>,
+// [Differentiability] System to project the derived-state gradient of a shell or soft actor
+// (TagT) to its state gradient. The derived state Δx_k = q_k - q_{k-1} has ∂Δx_k/∂q_k = I.
+template <class TagT>
+MOCHI_FORCE_INLINE void ProjectDeformableDerivedStateGradient(
+    ecs::Included<TagT>,
     CDiffContainerDerivedState const& derivedStateGrad,
     CDiffContainerState& outStateGrad) {
   AsView(outStateGrad) = derivedStateGrad;
 }
 
-// [Differentiability] System to shift a shell's derived-state gradient to the previous state:
-// ∂Δx_k/∂q_{k-1} = -I.
-MOCHI_FORCE_INLINE void ShiftShellDerivedStateGradient(
-    ecs::Included<TagShellActor>,
+// [Differentiability] System to shift the derived-state gradient of a shell or soft actor (TagT)
+// to the previous state: ∂Δx_k/∂q_{k-1} = -I.
+template <class TagT>
+MOCHI_FORCE_INLINE void ShiftDeformableDerivedStateGradient(
+    ecs::Included<TagT>,
     CDiffContainerDerivedState& outDerivedStateGrad) {
   outDerivedStateGrad *= -1_r;
 }

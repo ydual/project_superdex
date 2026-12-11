@@ -349,6 +349,94 @@ void mochi::soft::AssembleBodyImpl(
       });
 }
 
+// Gradient of the step energy wrt the previous step, for back-propagation. Only inertia and mass
+// damping depend on it. With GradTarget::Previous, the variable is the stage-start displacement u₀;
+// with GradTarget::PreviousDelta, it is the previous step's delta Δx = dt·v₀, which only inertia
+// reads. Both enter as -(their residual wrt u): InertiaWork is called with the displacement and its
+// target swapped, which negates its residual.
+static void AssemblePreviousStepGradient(
+    AssemblyParams const& params,
+    CLocal2GlobalMap const& l2g,
+    CNodalBasedStructure const& nbs,
+    CFemVolumeDiscretizationP1Q1 const& femVolDisc,
+    CSoftMaterialParams const& materialParams,
+    CTimeIntegratorState const& intState,
+    ColumnVectorView<real const> currDispl,
+    ColumnVectorView<real const> stageStartDispl,
+    ColumnVectorView<real const> stageStartVel,
+    ActorSnle& outSnle,
+    CActiveVolumeElements const* activeVolElems) {
+  using soft::SoftStencilElement;
+  MOCHI_ASSERT_VERBOSE(
+      !params.assemObj && params.assemRes && !params.assemDRes, "Invalid request");
+  MOCHI_ASSERT_VERBOSE(
+      materialParams.stiffnessDampingCoefficient == 0_r,
+      "Differentiable soft actors do not support stiffness damping.");
+  outSnle.fullResidual.SetZero();
+  constexpr int kBatchSize = kDefaultFemBatchSize;
+  real const dtfi2 = 1_r / Sqr(intState.dtStage);
+  real const massDampingScale = params.gradTarget == GradTarget::Previous
+      ? soft::ComputeSoftDampingScales(
+            materialParams, intState.dtStage, /*hasInertia*/ true, /*hasStress*/ false)
+            .massDampingScale
+      : 0_r;
+  ColumnVector<real> const predTarget = stageStartDispl + intState.dtStage * stageStartVel;
+  Span<real const> const predTargetSpan = predTarget.GetConstSpan();
+  Span<real const> const stageStartSpan = stageStartDispl.GetConstSpan();
+  Span<real const> const activeVolWeights =
+      activeVolElems ? activeVolElems->ViewWeights() : Span<real const>{};
+  auto const elements = MakeConstSpan(femVolDisc.femElements);
+  ElOpFnType<SoftStencilElement> const op =
+      [&](NdArray<int, kBatchSize> const& elemIndices,
+          Span<int const> indicesFlat,
+          fem::BatchElementVector<kBatchSize, SoftStencilElement> const& displ,
+          BatchDouble<kBatchSize>* outEnergy,
+          fem::BatchElementVector<kBatchSize, SoftStencilElement>* outRes,
+          fem::BatchElementMatrix<kBatchSize, SoftStencilElement>* outDRes,
+          bool /*projectPsd*/) -> bool {
+    MOCHI_ASSERT_VERBOSE(
+        !outEnergy && !outDRes && outRes, "The previous-step gradient is a residual only.");
+    fem::BatchElementVector<kBatchSize, SoftStencilElement> target MOCHI_NO_INIT;
+    fem::GatherBatchElementVector<kBatchSize, SoftStencilElement>(
+        indicesFlat, elemIndices, predTargetSpan, target);
+    bool out = fem::InertiaWork<kBatchSize>(
+        elemIndices,
+        elements,
+        target,
+        displ,
+        nullptr,
+        outRes,
+        materialParams.density,
+        dtfi2,
+        activeVolWeights);
+    if (massDampingScale > 0_r) {
+      fem::GatherBatchElementVector<kBatchSize, SoftStencilElement>(
+          indicesFlat, elemIndices, stageStartSpan, target);
+      out |= fem::InertiaWork<kBatchSize>(
+          elemIndices,
+          elements,
+          target,
+          displ,
+          nullptr,
+          outRes,
+          materialParams.density,
+          massDampingScale,
+          activeVolWeights);
+    }
+    return out;
+  };
+  AssemblyActiveSubset const activeSubset = activeVolElems
+      ? AssemblyActiveSubset{activeVolElems->ViewIndices(), activeVolElems->ViewIsActive()}
+      : AssemblyActiveSubset{};
+  AssembleObjResDRes<SoftStencilElement>(
+      l2g,
+      nbs,
+      op,
+      currDispl,
+      AssemblyResults<real>{.outRes = AsView(outSnle.fullResidual), .params = params},
+      activeSubset);
+}
+
 void mochi::soft::AssembleBody(
     AssemblyParams const& params, // external parameter
     ecs::Included<TagSoftActor>,
@@ -379,6 +467,36 @@ void mochi::soft::AssembleBody(
   static_assert(
       static_cast<int>(experimental::RomProjectionStrategy::Count) == 2,
       "Please update logic below if RomProjectionStrategy enum changes");
+
+  // Back-propagation targets other than the current state. A soft actor has no differentiable
+  // input, and only inertia and mass damping depend on the previous step.
+  auto const gradTarget = params.gradTarget;
+  if (gradTarget == GradTarget::CurrentInput || gradTarget == GradTarget::PreviousInput) {
+    MOCHI_ASSERT_VERBOSE(
+        !params.assemObj && params.assemRes && !params.assemDRes, "Invalid request");
+    outActorSnle.fullResidual.Resize(0);
+    return;
+  }
+  if (gradTarget == GradTarget::Previous || gradTarget == GradTarget::PreviousDelta) {
+    MOCHI_ASSERT_VERBOSE(!isRom && !isNestedSoft, "Not a differentiable soft actor.");
+    if (!hasInertia || !IsFinite(intState.dtStage)) {
+      outActorSnle.fullResidual.SetZero();
+      return;
+    }
+    AssemblePreviousStepGradient(
+        params,
+        l2g,
+        nbs,
+        femVolDisc,
+        materialParams,
+        intState,
+        currDispl.value,
+        stageStartDispl.value,
+        stageStartVel.value,
+        outActorSnle,
+        activeVolElems);
+    return;
+  }
 
   if (!hasGravity && !hasInertia && !hasStress) {
     // Only nested soft actors may reach here. Note their Dresidual in this case must NOT be

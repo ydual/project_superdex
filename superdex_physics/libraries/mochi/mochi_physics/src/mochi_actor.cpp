@@ -3379,15 +3379,17 @@ void diffsim::SetExternalForcesOnDofsBackward(
   }
 }
 
-// Node positions are the reference positions plus the displacement DoFs of the shell: the gradient
-// wrt them is that wrt the DoFs.
+// Node positions are the reference positions plus the displacement DoFs of the shell or soft actor:
+// the gradient wrt them is that wrt the DoFs.
 void diffsim::GetNodePositionsLocalBackward(
     Actor* actor,
     Span<real const> gradOutput,
     Error& error) {
   MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED();
   MOCHI_ERROR_IF_NOT(
-      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+      actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft,
+      error,
+      "Only shell and soft actors are supported.");
   MOCHI_ERROR_IF_NOT(
       isize(gradOutput) == actor->GetNumDofs(), error, "gradOutput size must equal GetNumDofs().");
   MOCHI_ERROR_IF_NOT(IsFinite(gradOutput), error, "gradOutput must be finite.");
@@ -3402,7 +3404,9 @@ void diffsim::SetNodePositionsLocalBackward(
     Error& error) {
   MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED(const);
   MOCHI_ERROR_IF_NOT(
-      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+      actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft,
+      error,
+      "Only shell and soft actors are supported.");
   MOCHI_ERROR_IF_NOT(
       isize(outGradPositions) == actor->GetNumDofs(),
       error,
@@ -3418,7 +3422,9 @@ void diffsim::SetNodeVelocitiesLocalBackward(
     Error& error) {
   MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED(const);
   MOCHI_ERROR_IF_NOT(
-      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+      actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft,
+      error,
+      "Only shell and soft actors are supported.");
   MOCHI_ERROR_IF_NOT(
       isize(outGradVelocities) == actor->GetNumDofs(),
       error,

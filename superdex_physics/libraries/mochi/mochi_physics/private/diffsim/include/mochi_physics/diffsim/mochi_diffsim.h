@@ -118,10 +118,10 @@ MOCHI_API void SetVelocityBackward(
 MOCHI_API void
 SetCenterOfMassTransformBackward(Actor const* actor, Span<real> outGradTransform, Error& error);
 
-// Shell actors. Node positions and velocities are in the actor's local frame, 3 values per node, as
-// in Actor::GetNodePositionsLocal.
+// Shell and soft actors. Node positions and velocities are in the actor's local frame, 3 values per
+// node, as in Actor::GetNodePositionsLocal.
 
-// Adds the gradient of the loss wrt the node positions of a shell actor after the step.
+// Adds the gradient of the loss wrt the node positions of a shell or soft actor after the step.
 MOCHI_API void
 GetNodePositionsLocalBackward(Actor* actor, Span<real const> gradOutput, Error& error);
 
