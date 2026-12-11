@@ -19,6 +19,7 @@
 #include "mochi_deformable.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_shell.h"
 
 #include <mochi_core/contact/contact_correspondence.h>
@@ -130,6 +131,26 @@ static void TransformToColliderSpacePointCloud(
   });
 }
 
+// Positions relative to the anchor vertices of the contacts, like QueryRimlsCollider.
+static void TransformToColliderSpaceRimls(
+    entt::registry const& reg,
+    entt::entity collider,
+    CContactSamples<TimeStep::Current> const& samples,
+    ContactDetectionResult const& stageStart,
+    VMatrix4x4r const& colliderFromCollidingT,
+    Span<ContactCorrespondence::Pair const> missingSamples,
+    Span<Real3> outPos) {
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  auto const& disp = reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider).value;
+  for (int i = 0; i < missingSamples.size(); ++i) {
+    auto const& [sampleIdx, contactIdx] = missingSamples[i];
+    Vec4r const collidingSamplePos = ToSimd(samples.positions[sampleIdx], 1_r);
+    Real3 const anchorPosition =
+        rimlsCollider.VertexPosition(disp, stageStart.colliderFeatureIndices[contactIdx]);
+    outPos[i] = ToReal3(DotVecMat4x4(collidingSamplePos, colliderFromCollidingT)) - anchorPosition;
+  }
+}
+
 static void TransformToColliderSpaceRigid(
     CContactSamples<TimeStep::Current> const& samples,
     VMatrix4x4r const& colliderFromCollidingT,
@@ -163,10 +184,13 @@ static void AddPerCollisionMissingStageStartContacts(
     return;
   }
 
-  // Identify collider type.
-  bool const isMappedCollider =
+  // Identify collider type. A RIMLS surface replaces the mapped SDF of a soft collider, and its
+  // contacts have collider features and integration weights like those of point-cloud colliders.
+  bool const isRimlsCollider = reg.all_of<CRimlsCollider>(collider);
+  bool const isMappedCollider = !isRimlsCollider &&
       reg.try_get<CSdfMapping<TimeStep::Current> const>(collider) != nullptr;
-  bool const isPointCloudCollider = reg.all_of<TagUsePointCloudContact>(collider);
+  bool const isPointCloudCollider =
+      isRimlsCollider || reg.all_of<TagUsePointCloudContact>(collider);
 
   // Get the transform of the collider.
   auto const& root = reg.get<CRootTransform const>(collider);
@@ -181,7 +205,16 @@ static void AddPerCollisionMissingStageStartContacts(
   DynamicArray<Real3> posCollidingMissing(&allocator);
   int const numMissing = isize(missingSamples);
   posCollidingMissing.resize_noinit(numMissing);
-  if (isMappedCollider) {
+  if (isRimlsCollider) {
+    TransformToColliderSpaceRimls(
+        reg,
+        collider,
+        samples,
+        stageStart,
+        colliderFromCollidingT,
+        missingSamples,
+        posCollidingMissing);
+  } else if (isMappedCollider) {
     TransformToColliderSpaceMapped(stageStart, missingSamples, posCollidingMissing);
   } else if (isPointCloudCollider) {
     TransformToColliderSpacePointCloud(

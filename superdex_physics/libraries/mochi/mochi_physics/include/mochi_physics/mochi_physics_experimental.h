@@ -616,15 +616,16 @@ struct McKibbenActuatorParams {
 */
 
 /**
- * @brief [Experimental] Parameters of the IMLS surface of a shell collider.
+ * @brief [Experimental] Parameters of the IMLS surface of a shell or soft collider.
  *
  * @see EnableImlsCollider
  */
 struct ImlsColliderParams {
   /**
-   * @brief Support radius of the surface: a contact depends on the shell vertices within this
-   * distance of the colliding point. 2 to 3 times the largest edge length of the shell's mesh is a
-   * good start. Must exceed the point-cloud radius plus the penalty threshold distance.
+   * @brief Support radius of the surface: a contact depends on the surface vertices within this
+   * distance of the colliding point. 2 to 3 times the largest edge length of the surface mesh is a
+   * good start. Must exceed the contact range: the penalty threshold distance, plus the point-cloud
+   * radius for shells.
    */
   real radius = 0_r;
 
@@ -637,23 +638,31 @@ struct ImlsColliderParams {
 };
 
 /**
- * @brief [Experimental] Makes other actors detect contact with a shell actor against a smooth
- * implicit surface through its vertices, instead of against the spheres of its point cloud.
+ * @brief [Experimental] Makes other actors detect contact with a shell or soft actor against a
+ * smooth implicit surface through its surface vertices, instead of against its default collider
+ * (the spheres of a shell's point cloud, or the mapped SDF of a soft actor).
  *
  * The surface is the robust implicit moving least squares (RIMLS) surface of Du et al., "Robust and
- * Artefact-Free Deformable Contact with Smooth Surface Representations" (2024). The shell is
- * two-sided, with the point-cloud radius as its half thickness. The contact response (penalty,
- * friction and damping) is the same as for other colliders. Unlike other deformable colliders,
- * contacts with the surface can use elasto-plastic friction (see
- * ContactParams::preferElastoPlasticFriction): each contact is attached to a vertex of the shell,
+ * Artefact-Free Deformable Contact with Smooth Surface Representations" (2024).
+ * - Shell actors: the surface interpolates the shell's mesh and is two-sided, with the point-cloud
+ *   radius as its half thickness.
+ * - Soft actors: the surface interpolates the boundary of the tetrahedral mesh, and is one-sided:
+ *   its distance is negative inside the actor.
+ *
+ * The contact response (penalty, friction and damping) is the same as for other colliders. Unlike
+ * other deformable colliders, contacts with the surface can use elasto-plastic friction (see
+ * ContactParams::preferElastoPlasticFriction): each contact is attached to a vertex of the surface,
  * and releases its friction preload when it moves on to another vertex.
  *
- * @warning Experimental. Self-contact of the shell is not supported with an IMLS collider: it
- * yields no contacts. With ExperimentalEvalParams::explicitNormals, contacts with the surface have
- * no friction or damping.
+ * @warning Experimental. Self-contact is not supported with an IMLS collider: it yields no
+ * contacts. A colliding point that penetrates a soft actor deeper than the support radius finds no
+ * surface vertices, and so no contact. With ExperimentalEvalParams::explicitNormals, contacts with
+ * the surface have no friction or damping.
  *
  * @param[in] actor Shell actor with ColliderType::PointCloud, and with
- * PointCloudColliderParams::colliderTriangleElementType unset.
+ * PointCloudColliderParams::colliderTriangleElementType unset; or soft actor with
+ * ColliderType::Sdf or ColliderType::Auto (see ExperimentalSoftActorParams::colliderType), that is
+ * not a ROM or nested actor and has neither a deep flow nor a contact skin.
  * @param[in] params Parameters of the surface.
  * @param[in,out] error Error status. Check @ref Error::IsOK for success.
  */

@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -327,4 +328,376 @@ TEST_F(MochiRimlsShellFrictionScene, PatchSlidesFreelyWithoutFriction) {
   real const slide = Slide(kSlopeTangent, 0_r, kDuration);
   real const expected = ExpectedSlide(kSlopeTangent, 0_r, kDuration);
   EXPECT_NEAR(slide, expected, 0.1_r * expected);
+}
+
+namespace {
+
+// A bunny-shaped tetrahedral mesh, made of the voxels of a grid whose center is inside a union of
+// ellipsoids (body, head, ears, tail and feet), each split into six tetrahedra around its main
+// diagonal so that neighbor voxels share faces. Its local frame has +y up and the head toward +x,
+// with the feet at y = 0. About 0.17 long, 0.16 tall and 0.09 wide.
+struct BunnyTetMesh {
+  DynamicArray<Real3> coordinates;
+  DynamicArray<Int4> connectivity;
+};
+
+BunnyTetMesh MakeBunnyTetMesh(real voxelSize) {
+  struct Ellipsoid {
+    Real3 center;
+    Real3 radii;
+  };
+  Ellipsoid const parts[] = {
+      {.center = {0_r, 0.045_r, 0_r}, .radii = {0.06_r, 0.045_r, 0.045_r}}, // body
+      {.center = {0.05_r, 0.085_r, 0_r}, .radii = {0.032_r, 0.028_r, 0.028_r}}, // head
+      {.center = {0.04_r, 0.125_r, 0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
+      {.center = {0.04_r, 0.125_r, -0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
+      {.center = {-0.062_r, 0.05_r, 0_r}, .radii = {0.016_r, 0.016_r, 0.016_r}}, // tail
+      {.center = {0.035_r, 0.012_r, 0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
+      {.center = {0.035_r, 0.012_r, -0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
+  };
+  auto const inside = [&](Real3 const& x) {
+    for (Ellipsoid const& part : parts) {
+      Real3 const q = x - part.center;
+      real const r = Sqr(q[0] / part.radii[0]) + Sqr(q[1] / part.radii[1]) +
+          Sqr(q[2] / part.radii[2]);
+      if (r < 1_r) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  Real3 const lower{-0.085_r, 0_r, -0.05_r};
+  Int3 const numCells{
+      (int)std::ceil(0.18_r / voxelSize),
+      (int)std::ceil(0.165_r / voxelSize),
+      (int)std::ceil(0.1_r / voxelSize)};
+  auto const gridIndex = [&](int i, int j, int k) {
+    return i + (numCells[0] + 1) * (j + (numCells[1] + 1) * k);
+  };
+  DynamicArray<int> nodeOfGridPoint;
+  nodeOfGridPoint.resize((numCells[0] + 1) * (numCells[1] + 1) * (numCells[2] + 1), -1);
+
+  BunnyTetMesh mesh;
+  auto const node = [&](int i, int j, int k) {
+    int& n = nodeOfGridPoint[gridIndex(i, j, k)];
+    if (n < 0) {
+      n = isize(mesh.coordinates);
+      mesh.coordinates.push_back(lower + Real3{(real)i, (real)j, (real)k} * voxelSize);
+    }
+    return n;
+  };
+  // Kuhn subdivision of the unit cube: one tetrahedron per path from corner 0 to corner 7 along the
+  // axes, given by the order in which the path visits them.
+  constexpr int kAxisOrders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+  for (int k = 0; k < numCells[2]; ++k) {
+    for (int j = 0; j < numCells[1]; ++j) {
+      for (int i = 0; i < numCells[0]; ++i) {
+        Real3 const center = lower + Real3{i + 0.5_r, j + 0.5_r, k + 0.5_r} * voxelSize;
+        if (!inside(center)) {
+          continue;
+        }
+        for (auto const& order : kAxisOrders) {
+          Int3 corner{i, j, k};
+          Int4 tet;
+          tet[0] = node(corner[0], corner[1], corner[2]);
+          for (int s = 0; s < 3; ++s) {
+            corner[order[s]] += 1;
+            tet[s + 1] = node(corner[0], corner[1], corner[2]);
+          }
+          // Positive orientation.
+          Real3 const& p0 = mesh.coordinates[tet[0]];
+          real const volume = Dot(
+              Cross(mesh.coordinates[tet[1]] - p0, mesh.coordinates[tet[2]] - p0),
+              mesh.coordinates[tet[3]] - p0);
+          if (volume < 0_r) {
+            std::swap(tet[2], tet[3]);
+          }
+          mesh.connectivity.push_back(tet);
+        }
+      }
+    }
+  }
+  return mesh;
+}
+
+// Two soft bunnies with IMLS colliders: each detects contact against the other's smooth surface,
+// which interpolates the boundary nodes of its tetrahedral mesh.
+class MochiRimlsSoftBunnyScene : public test::MochiSceneTestBase {
+ protected:
+  Actor* _bunnyA = nullptr;
+  Actor* _bunnyB = nullptr;
+  Actor* _ground = nullptr;
+
+ public:
+  static constexpr real kVoxelSize = MOCHI_DEBUG ? 0.02_r : 0.0125_r;
+  static constexpr real kImlsRadius = 2.5_r * kVoxelSize;
+  static constexpr real kGravityMagnitude = 9.81_r;
+  static constexpr real kTimeStep = 0.005_r;
+  // Deepest penetration of a surface node into the other bunny's IMLS surface that the penalty
+  // allows under the impacts of the tests (about 3.5 mm at the release voxel size, where the
+  // mapped SDF collider allows about 5 mm).
+  static constexpr real kMaxPenetration = 0.4_r * kVoxelSize;
+
+  Actor* CreateBunny(
+      BunnyTetMesh const& mesh,
+      TransformRT const& worldFromLocal,
+      char const* name,
+      bool enableImls = true) {
+    SoftActorParams params;
+    params.name = name;
+    params.shape = _scene->GetContext()->CreateTetMeshShape(
+        Flatten(MakeConstSpan(mesh.coordinates)),
+        Flatten(MakeConstSpan(mesh.connectivity)),
+        ErrorAssert{});
+    params.material.density = 1000_r;
+    params.material.type = SoftMaterialType::NeoHookean;
+    params.material.neoHookean.poissonRatio = 0.3_r;
+    params.material.neoHookean.youngsModulus = 1e5_r;
+    params.contact.penaltyCoefficient = 1e9_r;
+    params.worldFromLocal = worldFromLocal;
+    // Other actors detect contact with soft actors that have a collider, which the IMLS surface
+    // replaces.
+    ExperimentalSoftActorParams experimentalParams;
+    experimentalParams.colliderType = ColliderType::Sdf;
+    Actor* const actor = CreateSoftActor(_scene, params, experimentalParams, ErrorAssert{});
+    if (enableImls) {
+      EnableImlsCollider(actor, ImlsColliderParams{.radius = kImlsRadius}, ErrorAssert{});
+    }
+    return actor;
+  }
+
+  void AddGround() {
+    RigidActorParams params;
+    params.name = "Ground";
+    params.shape = _scene->GetContext()->CreatePlaneShape(Real3{0_r, 1_r, 0_r}, 0_r, ErrorAssert{});
+    params.isStatic = true;
+    params.colliderType = ColliderType::Plane;
+    _ground = _scene->CreateRigidActor(params, ErrorAssert{});
+  }
+
+  static Real3 Centroid(Span<Real3 const> nodes) {
+    Real3 centroid{};
+    for (Real3 const& node : nodes) {
+      centroid += node;
+    }
+    return centroid * (1_r / (real)isize(nodes));
+  }
+
+  static real MinHeight(Span<Real3 const> nodes) {
+    real minHeight = std::numeric_limits<real>::infinity();
+    for (Real3 const& node : nodes) {
+      EXPECT_TRUE(IsFinite(node[0]) && IsFinite(node[1]) && IsFinite(node[2]));
+      minHeight = Min(minHeight, node[1]);
+    }
+    return minHeight;
+  }
+
+  // Smallest signed distance of the surface nodes of `colliding` to the IMLS surface of `collider`,
+  // both in their current state. Negative inside the collider.
+  real MinDistanceToImlsSurface(Actor const* colliding, Actor const* collider) {
+    auto const& entityRegistry = GetRegistry();
+    auto const& collidingSurface = entityRegistry.get<CRimlsCollider>(GetEntity(colliding->GetHandle()));
+    auto const& colliderSurface = entityRegistry.get<CRimlsCollider>(GetEntity(collider->GetHandle()));
+    DynamicArray<Real3> const collidingNodes = test::GetWorldNodePositions(*colliding, kSpaceDim3);
+    DynamicArray<Real3> const colliderNodes = test::GetWorldNodePositions(*collider, kSpaceDim3);
+
+    // The collider's surface, in world space.
+    rimls::RimlsMesh surface = colliderSurface.mesh;
+    DynamicArray<Real3> vertices;
+    for (int v = 0; v < isize(colliderSurface.referencePositions); ++v) {
+      vertices.push_back(colliderNodes[colliderSurface.VertexNode(v)]);
+    }
+    surface.UpdatePositions(MakeConstSpan(vertices));
+
+    real minDistance = std::numeric_limits<real>::infinity();
+    DynamicArray<int> candidates;
+    for (int v = 0; v < isize(collidingSurface.referencePositions); ++v) {
+      Real3 const& x = collidingNodes[collidingSurface.VertexNode(v)];
+      candidates.clear();
+      for (int c = 0; c < isize(vertices); ++c) {
+        if (NormSqr(vertices[c] - x) < Sqr(colliderSurface.params.radius)) {
+          candidates.push_back(c);
+        }
+      }
+      real distance = 0_r;
+      Real3 grad;
+      if (surface.Evaluate(x, MakeConstSpan(candidates), colliderSurface.params, distance, grad)) {
+        minDistance = Min(minDistance, distance);
+      }
+    }
+    return minDistance;
+  }
+
+  void TearDown() override {
+    for (Actor* actor : {_bunnyA, _bunnyB, _ground}) {
+      if (actor) {
+        _scene->DestroyActor(actor);
+      }
+    }
+    test::MochiSceneTestBase::TearDown();
+  }
+};
+
+} // namespace
+
+TEST_F(MochiRimlsSoftBunnyScene, EnableBuildsSurfaceOnBoundaryNodes) {
+  BunnyTetMesh const mesh = MakeBunnyTetMesh(kVoxelSize);
+  _bunnyA = CreateBunny(mesh, TransformRT::Identity(), "BunnyA");
+  auto const& collider = GetRegistry().get<CRimlsCollider>(GetEntity(_bunnyA));
+  EXPECT_FALSE(collider.twoSided);
+  int const numVertices = isize(collider.referencePositions);
+  ASSERT_EQ(isize(collider.vertexNodes), numVertices);
+  EXPECT_GT(numVertices, 0);
+  EXPECT_LT(numVertices, isize(mesh.coordinates)) << "Interior nodes must not be vertices";
+  for (int v = 0; v < numVertices; ++v) {
+    int const node = collider.vertexNodes[v];
+    ASSERT_TRUE(node >= 0 && node < isize(mesh.coordinates));
+    EXPECT_EQ(collider.referencePositions[v], mesh.coordinates[node]);
+    if (v > 0) {
+      EXPECT_GT(node, collider.vertexNodes[v - 1]);
+    }
+  }
+
+  // One-sided: the distance is negative inside the body and positive outside, with an outward
+  // gradient.
+  DynamicArray<int> candidates;
+  DynamicArray<int> vertexIndices;
+  DynamicArray<NdArray<real, 3, 3>> vertexJacs;
+  auto const evaluate = [&](Real3 const& x, real& outDistance, Real3& outGrad) {
+    candidates.clear();
+    collider.hashTable.IteratePointsNearPosition(x, [&](int v) { candidates.push_back(v); });
+    std::sort(candidates.begin(), candidates.end());
+    int anchor = -1;
+    return collider.mesh.EvaluateContact(
+        x,
+        MakeConstSpan(candidates),
+        collider.params,
+        outDistance,
+        outGrad,
+        anchor,
+        vertexIndices,
+        vertexJacs);
+  };
+  real distance = 0_r;
+  Real3 grad;
+  // Just below the top of the body, above its center.
+  ASSERT_TRUE(evaluate(Real3{-0.02_r, 0.08_r, 0_r}, distance, grad));
+  EXPECT_LT(distance, 0_r);
+  EXPECT_GT(grad[1], 0_r);
+  // Just above it.
+  ASSERT_TRUE(evaluate(Real3{-0.02_r, 0.1_r, 0_r}, distance, grad));
+  EXPECT_GT(distance, 0_r);
+  EXPECT_GT(grad[1], 0_r);
+
+  Error errorRadius;
+  EnableImlsCollider(_bunnyA, ImlsColliderParams{.radius = 0_r}, errorRadius);
+  EXPECT_FALSE(errorRadius.IsOK());
+}
+
+// Two bunnies thrown at each other without gravity bounce off each other's IMLS surface: contact
+// forces are equal and opposite, so momentum is conserved, and the bunnies don't pass through.
+TEST_F(MochiRimlsSoftBunnyScene, BunniesBounceOffEachOther) {
+  _scene->SetGravity(Real3{});
+  BunnyTetMesh const mesh = MakeBunnyTetMesh(kVoxelSize);
+  // Face to face: B is A turned about y by a half turn, so their heads meet.
+  constexpr real kGap = 0.01_r;
+  constexpr real kHalfLength = 0.09_r; // Head tip, from the origin of the local frame.
+  constexpr real kSpeed = 0.5_r;
+  TransformRT worldFromA = TransformRT::Identity();
+  worldFromA.SetTranslation(Real3{-kHalfLength - 0.5_r * kGap, 0_r, 0_r});
+  TransformRT worldFromB = TransformRT::Identity();
+  worldFromB.SetRotation(Quaternion::FromAxisAngle(Real3{0_r, 1_r, 0_r}, kPI));
+  worldFromB.SetTranslation(Real3{kHalfLength + 0.5_r * kGap, 0_r, 0_r});
+  _bunnyA = CreateBunny(mesh, worldFromA, "BunnyA");
+  _bunnyB = CreateBunny(mesh, worldFromB, "BunnyB");
+  _bunnyA->SetVelocity(Real3{kSpeed, 0_r, 0_r}, Real3{}, ErrorAssert{});
+  _bunnyB->SetVelocity(Real3{-kSpeed, 0_r, 0_r}, Real3{}, ErrorAssert{});
+
+  real const massA = _bunnyA->GetMass(ErrorAssert{});
+  real const massB = _bunnyB->GetMass(ErrorAssert{});
+  _bunnyA->RegisterQuery(QueryType::TotalContactForce, test::ExpectOK{});
+  _bunnyB->RegisterQuery(QueryType::TotalContactForce, test::ExpectOK{});
+
+  constexpr real kDuration = 0.15_r;
+  int const numSteps = (int)std::lround(kDuration / kTimeStep);
+  int numStepsInContact = 0;
+  Real3 impulseA{};
+  real minDistance = std::numeric_limits<real>::infinity();
+  for (int i = 0; i < numSteps; ++i) {
+    _scene->Step(kTimeStep);
+    Real3 const forceA = _bunnyA->GetContactForceWorld(test::ExpectOK{});
+    Real3 const forceB = _bunnyB->GetContactForceWorld(test::ExpectOK{});
+    real const forceScale = Max(Norm(forceA), Norm(forceB));
+    if (forceScale > 0_r) {
+      ++numStepsInContact;
+      for (int axis = 0; axis < kSpaceDim3; ++axis) {
+        EXPECT_NEAR(forceA[axis] + forceB[axis], 0_r, 1e-3_r * forceScale) << "axis " << axis;
+      }
+    }
+    impulseA += forceA * kTimeStep;
+    // The surfaces may press into each other, but not pass through.
+    minDistance = Min(minDistance, MinDistanceToImlsSurface(_bunnyA, _bunnyB));
+    minDistance = Min(minDistance, MinDistanceToImlsSurface(_bunnyB, _bunnyA));
+  }
+
+  EXPECT_GT(numStepsInContact, 0) << "The bunnies never touched";
+  // B pushed A back toward -x.
+  EXPECT_LT(impulseA[0], -massA * kSpeed);
+  EXPECT_GT(minDistance, -kMaxPenetration) << "The bunnies passed through each other";
+  Real3 const velocityA = _bunnyA->GetLinearVelocity(ErrorAssert{});
+  Real3 const velocityB = _bunnyB->GetLinearVelocity(ErrorAssert{});
+  // They bounced: they now move apart, or at least no longer toward each other.
+  EXPECT_LT(velocityA[0], 0.5_r * kSpeed);
+  EXPECT_GT(velocityB[0], -0.5_r * kSpeed);
+  // Momentum is conserved.
+  Real3 const momentum = velocityA * massA + velocityB * massB;
+  EXPECT_LT(Norm(momentum), 0.05_r * kSpeed * (massA + massB));
+}
+
+// A bunny dropped across the back of another bunny standing on the ground lands on it: the contact
+// with the IMLS surface of the bottom bunny stops its fall without letting it sink in. The top
+// bunny then rolls off the curved back, which this test doesn't follow.
+TEST_F(MochiRimlsSoftBunnyScene, BunnyLandsOnBunny) {
+  _scene->SetGravity(Real3{0_r, -kGravityMagnitude, 0_r});
+  AddGround();
+  BunnyTetMesh const mesh = MakeBunnyTetMesh(kVoxelSize);
+  // The bottom bunny stands on the ground. The top bunny is a quarter turn about y, so that it
+  // lies across the bottom bunny's back, just above it.
+  constexpr real kBackHeight = 0.09_r;
+  constexpr real kDropHeight = 0.005_r;
+  TransformRT worldFromB = TransformRT::Identity();
+  worldFromB.SetTranslation(Real3{0_r, 0.001_r, 0_r});
+  _bunnyB = CreateBunny(mesh, worldFromB, "BunnyB");
+  TransformRT worldFromA = TransformRT::Identity();
+  worldFromA.SetRotation(Quaternion::FromAxisAngle(Real3{0_r, 1_r, 0_r}, 0.5_r * kPI));
+  worldFromA.SetTranslation(Real3{-0.04_r, kBackHeight + kDropHeight, 0_r});
+  _bunnyA = CreateBunny(mesh, worldFromA, "BunnyA");
+  real const weightA = _bunnyA->GetMass(ErrorAssert{}) * kGravityMagnitude;
+  real const startHeightA = Centroid(test::GetWorldNodePositions(*_bunnyA, kSpaceDim3))[1];
+
+  _bunnyA->RegisterQuery(QueryType::TotalContactForce, test::ExpectOK{});
+  constexpr real kDuration = 0.15_r;
+  int const numSteps = (int)std::lround(kDuration / kTimeStep);
+  real maxSupportA = 0_r;
+  real minDistance = std::numeric_limits<real>::infinity();
+  for (int i = 0; i < numSteps; ++i) {
+    _scene->Step(kTimeStep);
+    // All of the contact force on the top bunny is from the bottom bunny.
+    maxSupportA = Max(maxSupportA, _bunnyA->GetContactForceWorld(test::ExpectOK{})[1]);
+    minDistance = Min(minDistance, MinDistanceToImlsSurface(_bunnyA, _bunnyB));
+    minDistance = Min(minDistance, MinDistanceToImlsSurface(_bunnyB, _bunnyA));
+  }
+
+  DynamicArray<Real3> const nodesA = test::GetWorldNodePositions(*_bunnyA, kSpaceDim3);
+  DynamicArray<Real3> const nodesB = test::GetWorldNodePositions(*_bunnyB, kSpaceDim3);
+  // The bottom bunny pushed the top bunny up harder than its weight, to stop its fall.
+  EXPECT_GT(maxSupportA, weightA);
+  // Its centroid moved down as it landed and began to roll, but far less than in free fall.
+  real const freeFall = 0.5_r * kGravityMagnitude * kDuration * kDuration;
+  real const fallA = startHeightA - Centroid(nodesA)[1];
+  EXPECT_LT(fallA, freeFall / 3_r) << "The top bunny fell through";
+  EXPECT_GT(Centroid(nodesA)[1], Centroid(nodesB)[1]);
+  EXPECT_GT(MinHeight(nodesB), -kVoxelSize);
+  EXPECT_GT(minDistance, -kMaxPenetration) << "The bunnies passed through each other";
 }

@@ -659,7 +659,7 @@ static void QueryPointCloud(
     TransformRT const& worldFromCollider,
     Span<Real3 const> positionsInColliding,
     Span<int const> indicesToQuery,
-    ContactDetectionParams const& detectionParams,
+    ContactDetectionParams const& /* params */,
     Span<int const> colliderFeatureIndices,
     DynamicArray<int>& outIndices,
     DynamicArray<int>* outColliderFeatureIndices,
@@ -670,34 +670,11 @@ static void QueryPointCloud(
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outMapJac,
     DynamicArray<ColliderJacDofs>* outDofsJac,
-    WideColliderJacDofs* outDofsJacWide) {
+    WideColliderJacDofs* /* outDofsJacWide */) {
   MOCHI_ASSERT(
       kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart,
       "QueryPointCloud assumes TimeStep::Current or TimeStep::StageStart");
 
-  // Point-cloud colliders with a RIMLS surface use their own narrow phase.
-  if (auto const* rimlsCollider = reg.try_get<CRimlsCollider const>(collider)) {
-    QueryRimlsCollider(
-        *rimlsCollider,
-        reg.get<CFinalDisplacementRef<kTimeStep>>(collider).value,
-        /*thickness=*/reg.get<CPointCloudColliderParams>(collider).radius,
-        /*selfContact=*/colliding == collider,
-        worldFromColliding,
-        worldFromCollider,
-        positionsInColliding,
-        detectionParams.tolerance,
-        colliderFeatureIndices,
-        outIndices,
-        outColliderFeatureIndices,
-        outContacts,
-        outSdf,
-        outIsSdfGradUnitary,
-        outNDofs,
-        outColliderIntegrationWeights,
-        outMapJac,
-        outDofsJacWide);
-    return;
-  }
   MOCHI_ASSERT_VERBOSE(
       colliderFeatureIndices.empty() == (outColliderFeatureIndices != nullptr),
       "Provide or request collider features, but not both or neither.");
@@ -779,6 +756,62 @@ static void QueryPointCloud(
       outDofsJac);
 }
 
+// Half thickness of a RIMLS surface: the point-cloud radius of a two-sided shell, zero for the
+// one-sided boundary of a soft actor.
+static real GetRimlsThickness(
+    entt::registry const& reg,
+    entt::entity collider,
+    CRimlsCollider const& rimlsCollider) {
+  return rimlsCollider.twoSided ? reg.get<CPointCloudColliderParams const>(collider).radius : 0_r;
+}
+
+// Narrow phase of colliders with a RIMLS surface (see CRimlsCollider), which replaces the query of
+// their collider type.
+template <TimeStep kTimeStep>
+static void QueryRimls(
+    entt::registry const& reg,
+    entt::entity collider,
+    entt::entity colliding,
+    AnyShape const& /* colliderBoundsInCollider */,
+    TransformRT const& worldFromColliding,
+    TransformRT const& worldFromCollider,
+    Span<Real3 const> positionsInColliding,
+    Span<int const> /* indicesToQuery */,
+    ContactDetectionParams const& detectionParams,
+    Span<int const> colliderFeatureIndices,
+    DynamicArray<int>& outIndices,
+    DynamicArray<int>* outColliderFeatureIndices,
+    DynamicArray<Real3>& outContacts,
+    SdfInfo& outSdf,
+    bool& outIsSdfGradUnitary,
+    int* outNDofs,
+    DynamicArray<real>* outColliderIntegrationWeights,
+    DynamicArray<VMatrix3x3r>* outMapJac,
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* outDofsJacWide) {
+  static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  QueryRimlsCollider(
+      rimlsCollider,
+      reg.get<CFinalDisplacementRef<kTimeStep> const>(collider).value,
+      GetRimlsThickness(reg, collider, rimlsCollider),
+      /*selfContact=*/colliding == collider,
+      worldFromColliding,
+      worldFromCollider,
+      positionsInColliding,
+      detectionParams.tolerance,
+      colliderFeatureIndices,
+      outIndices,
+      outColliderFeatureIndices,
+      outContacts,
+      outSdf,
+      outIsSdfGradUnitary,
+      outNDofs,
+      outColliderIntegrationWeights,
+      outMapJac,
+      outDofsJacWide);
+}
+
 /*
   Get the query function pointer for full collision detection (points and distances)
 */
@@ -786,6 +819,10 @@ template <TimeStep kTimeStep>
 static auto GetQueryFuncForPointsAndSdf(entt::registry const& reg, entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
   auto queryFunc = &QueryBasicShape<CBoxCollider>;
+  // A RIMLS surface replaces the query of the collider type.
+  if (reg.all_of<CRimlsCollider>(collider)) {
+    return &QueryRimls<kTimeStep>;
+  }
   switch (colliderType) {
     case ColliderType::Sphere: {
       queryFunc = &QueryBasicShape<CSphereCollider>;
@@ -979,14 +1016,72 @@ static void QueryPointCloudPointsOnly(
       /*outJacWorldFromDofs=*/nullptr);
 }
 
+// Points-only query for colliders with a RIMLS surface: the stage-start positions of the contacts
+// relative to their anchor vertices.
+static void QueryRimlsPointsOnly(
+    entt::registry const& reg,
+    entt::entity collider,
+    TransformRT const& /* worldFromColliding */,
+    TransformRT const& worldFromCollidingStageStart,
+    TransformRT const& /* worldFromCollider */,
+    TransformRT const& worldFromColliderStageStart,
+    Span<Real3 const> /* samples */,
+    Span<Real3 const> samplesStageStart,
+    Span<int const> sampleIndices,
+    Span<int const> colliderFeatureIndices,
+    Span<Real3 const> /* posColliding */,
+    DynamicArray<Real3>& positionsBuffer,
+    DynamicArray<int>& outIndices,
+    DynamicArray<Real3>& outPosCollidingStageStart) {
+  MOCHI_ASSERT_VERBOSE(
+      isize(sampleIndices) == isize(colliderFeatureIndices),
+      "Size mismatch between colliding samples and collider features.");
+  if (sampleIndices.empty()) {
+    return;
+  }
+  // The query takes contiguous points.
+  positionsBuffer.clear();
+  positionsBuffer.reserve(sampleIndices.size());
+  for (int const i : sampleIndices) {
+    positionsBuffer.push_back(samplesStageStart[i]);
+  }
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  SdfInfo sdfUnused;
+  bool isSdfGradUnitaryUnused{};
+  QueryRimlsCollider(
+      rimlsCollider,
+      reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(collider).value,
+      GetRimlsThickness(reg, collider, rimlsCollider),
+      /*selfContact=*/false,
+      worldFromCollidingStageStart,
+      worldFromColliderStageStart,
+      MakeConstSpan(positionsBuffer),
+      /*tolerance=*/kInf,
+      colliderFeatureIndices,
+      outIndices,
+      /*outColliderFeatureIndices=*/nullptr,
+      outPosCollidingStageStart,
+      sdfUnused,
+      isSdfGradUnitaryUnused,
+      /*outNDofs=*/nullptr,
+      /*outColliderIntegrationWeights=*/nullptr,
+      /*outJacColliderFromWorld=*/nullptr,
+      /*outJacWorldFromDofsWide=*/nullptr);
+  // Every contact has a position: the caller only reads outIndices for queries that miss some.
+  outIndices.clear();
+}
+
 /*
   Get the query function pointer for stage-start contact positions (points only). Unsuffixed
   arguments are current values.
 */
 static auto GetQueryFuncForPointsOnly(entt::registry const& reg, entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
-  // MappedSdfCollider requires a special function. Point-cloud colliders use their own query.
-  // Other colliders are rigid and just use a transform function.
+  // RIMLS surfaces, MappedSdfCollider and point-cloud colliders use their own queries. Other
+  // colliders are rigid and just use a transform function.
+  if (reg.all_of<CRimlsCollider>(collider)) {
+    return &QueryRimlsPointsOnly;
+  }
   if (colliderType == ColliderType::PointCloud) {
     return &QueryPointCloudPointsOnly;
   }
@@ -1318,8 +1413,10 @@ static void DetectCollisionsWithSingleCollider(
   outResult.jacColliderFromWorld.resize_noinit(1);
   outResult.jacColliderFromWorld[0] = ToVMatrix3x3Transpose(worldFromCollider.GetRotation());
 
-  // Only mapped colliders have Jacobians that aren't rotations.
-  outResult.isNormalCollidingUnitary = !reg.all_of<CSdfMapping<kTimeStep>>(collider);
+  // Only mapped colliders have Jacobians that aren't rotations. A RIMLS surface replaces the mapped
+  // SDF of a soft collider.
+  outResult.isNormalCollidingUnitary =
+      !reg.all_of<CSdfMapping<kTimeStep>>(collider) || reg.all_of<CRimlsCollider>(collider);
 
   // Run the collision query.
   auto queryFunc = GetQueryFuncForPointsAndSdf<kTimeStep>(reg, collider);
@@ -5856,13 +5953,19 @@ void mochi::CollisionDetectionPipeline(entt::registry& reg, CIslandDescendants c
         sem, "UpdateSpatialHashTable", &UpdateSpatialHashTable<kTimeStep>, reg, actors);
   }
 
-  // Likewise for the RIMLS surfaces of shell colliders.
+  // Likewise for the RIMLS surfaces of shell and soft colliders.
   ecs::ScheduleInvokeForEach(
       sem,
       "UpdateRimlsCollider",
       &UpdateRimlsCollider<kTimeStep>,
       reg,
       descendants.shellActors);
+  ecs::ScheduleInvokeForEach(
+      sem,
+      "UpdateRimlsCollider",
+      &UpdateRimlsCollider<kTimeStep>,
+      reg,
+      descendants.softActors);
 
   // The above must complete before collision detection can start.
   sem.Wait();

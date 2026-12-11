@@ -31,20 +31,27 @@
 namespace mochi {
 
 /**
- * @brief RIMLS (robust implicit moving least squares) surface of a shell actor with a point-cloud
- * collider. When present, other actors detect contact with the shell against this smooth surface
- * instead of against the spheres of the point cloud (see QueryPointCloud).
+ * @brief RIMLS (robust implicit moving least squares) surface of a deformable actor. When present,
+ * other actors detect contact with the actor against this smooth surface instead of its default
+ * collider (see QueryRimlsCollider).
  *
- * A contact is a colliding sample within the contact range of the surface. Its distance is
- * |d| - thickness, where d is the RIMLS distance and the thickness is the point-cloud radius: the
- * shell is two-sided. The contact is anchored to a vertex of the shell (its collider feature),
- * which moves the contact tangentially, while the normal coupling to the shell's DoFs is the exact
- * gradient of the distance (see rimls::RimlsMesh::EvaluateContact). Contact positions are relative
- * to that vertex, so the contacts keep friction anchors (see TagDeformableFrictionAnchors).
+ * The surface interpolates the vertices of a triangle mesh, each of which is a node of the actor:
+ * - Shell actors with a nodal point-cloud collider: the shell's own mesh. The shell is two-sided:
+ *   the contact distance is |d| - thickness, where d is the RIMLS distance and the thickness is the
+ *   point-cloud radius.
+ * - Soft actors: the boundary of the tetrahedral mesh, wound outward. The surface is one-sided: the
+ *   contact distance is d, negative inside.
+ *
+ * A contact is a colliding sample within the contact range of the surface. It is anchored to a
+ * vertex of the surface (its collider feature), which moves the contact tangentially, while the
+ * normal coupling to the actor's DoFs is the exact gradient of the distance (see
+ * rimls::RimlsMesh::EvaluateContact). Contact positions are relative to that vertex, so the contacts
+ * keep friction anchors (see TagDeformableFrictionAnchors).
  *
  * @note mesh and hashTable are scratch state, overwritten with the vertices of the state being
  * evaluated (see UpdateRimlsCollider), like CSpatialHashTable.
- * @note Limitations: no self-contact (a self pair yields no contacts), and with
+ * @note Limitations: no self-contact (a self pair yields no contacts), a sample deeper than the
+ * support radius below a one-sided surface finds no vertices and so no contact, and with
  * ExperimentalEvalParams::explicitNormals the stage-start distance is not evaluated, which cancels
  * friction and damping for these contacts.
  */
@@ -55,13 +62,34 @@ struct CRimlsCollider : NoCopy {
   SpatialHashTable hashTable;
   // Vertex positions at zero displacement, in the actor's local frame.
   DynamicArray<Real3> referencePositions;
+  // Node of the actor of each vertex, whose DoFs move the vertex. Empty if vertex i is node i.
+  DynamicArray<int> vertexNodes;
+  // Whether the surface is a two-sided shell rather than the boundary of a volume.
+  bool twoSided = true;
   DynamicArray<Real3> positionsScratch;
 
+  /**
+   * @param[in] vertexNodesIn Node of each vertex, or empty if vertex i is node i.
+   */
   CRimlsCollider(
       rimls::RimlsParams const& paramsIn,
       Span<Real3 const> referencePositionsIn,
       Span<Int3 const> triangles,
+      Span<int const> vertexNodesIn,
+      bool twoSidedIn,
       real spatialHashLoadFactor);
+
+  [[nodiscard]] int VertexNode(int vertex) const {
+    return vertexNodes.empty() ? vertex : vertexNodes[vertex];
+  }
+
+  /// @brief Position of a vertex in the actor's local frame, for the given displacements of the
+  /// actor's nodes.
+  [[nodiscard]] Real3 VertexPosition(ColumnVectorView<real const> displacements, int vertex) const {
+    int const offset = kSpaceDim3 * VertexNode(vertex);
+    return referencePositions[vertex] +
+        Real3{displacements[offset], displacements[offset + 1], displacements[offset + 2]};
+  }
 };
 
 /// @brief Sets the RIMLS surface and its hash table to the vertices of the given state.
@@ -81,7 +109,7 @@ void UpdateRimlsCollider(
  * distance.
  *
  * @param[in] colliderDisplacements Displacements of the collider in the state of the query.
- * @param[in] thickness Half thickness of the shell.
+ * @param[in] thickness Half thickness of a two-sided surface; zero for a one-sided one.
  * @param[in] tolerance Contacts are the points whose distance is below it.
  */
 void QueryRimlsCollider(
@@ -107,8 +135,8 @@ void QueryRimlsCollider(
 namespace rimls_contact {
 void InitializeOnce(entt::registry& reg);
 
-/// @brief Gives a shell actor with a nodal point-cloud collider a RIMLS surface (see
-/// experimental::EnableImlsCollider).
+/// @brief Gives a shell actor with a nodal point-cloud collider, or a soft actor, a RIMLS surface
+/// (see experimental::EnableImlsCollider).
 void Enable(
     entt::registry& reg,
     entt::entity e,

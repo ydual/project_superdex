@@ -21,6 +21,7 @@
 #include "mochi_point_cloud_contact.h"
 #include "mochi_shell.h"
 
+#include <mochi_core/geometry/tetrahedral_mesh.h>
 #include <mochi_core/utils/constants.h>
 #include <mochi_core/utils/debug.h>
 #include <mochi_core/utils/math_utils.h>
@@ -48,6 +49,8 @@ CRimlsCollider::CRimlsCollider(
     rimls::RimlsParams const& paramsIn,
     Span<Real3 const> referencePositionsIn,
     Span<Int3 const> triangles,
+    Span<int const> vertexNodesIn,
+    bool twoSidedIn,
     real spatialHashLoadFactor)
     : params(paramsIn),
       mesh(isize(referencePositionsIn), triangles),
@@ -56,7 +59,10 @@ CRimlsCollider::CRimlsCollider(
           isize(referencePositionsIn),
           spatialHashLoadFactor)),
       referencePositions(referencePositionsIn.begin(), referencePositionsIn.end()),
+      vertexNodes(vertexNodesIn.begin(), vertexNodesIn.end()),
+      twoSided(twoSidedIn),
       positionsScratch(referencePositionsIn.begin(), referencePositionsIn.end()) {
+  MOCHI_ASSERT_VERBOSE(vertexNodes.empty() || isize(vertexNodes) == isize(referencePositions));
   mesh.UpdatePositions(MakeConstSpan(positionsScratch));
   for (int i = 0; i < isize(positionsScratch); ++i) {
     hashTable.AddPoint(i, positionsScratch[i]);
@@ -69,14 +75,12 @@ void UpdateRimlsCollider(
     CRimlsCollider& outCollider) {
   ColumnVectorView<real const> const displacements = displacementsRef.value;
   int const numVertices = isize(outCollider.referencePositions);
-  MOCHI_ASSERT_VERBOSE(displacements.size() == kSpaceDim3 * numVertices);
+  MOCHI_ASSERT_VERBOSE(
+      outCollider.vertexNodes.empty() ? displacements.size() == kSpaceDim3 * numVertices
+                                      : displacements.size() % kSpaceDim3 == 0);
   outCollider.hashTable.Reset();
   for (int i = 0; i < numVertices; ++i) {
-    Real3 const position =
-        outCollider.referencePositions[i] + Real3{
-                                                displacements[kSpaceDim3 * i],
-                                                displacements[kSpaceDim3 * i + 1],
-                                                displacements[kSpaceDim3 * i + 2]};
+    Real3 const position = outCollider.VertexPosition(displacements, i);
     outCollider.positionsScratch[i] = position;
     outCollider.hashTable.AddPoint(i, position);
   }
@@ -133,11 +137,7 @@ void QueryRimlsCollider(
     outSdf.resize_noinit(numPoints);
     for (int i = 0; i < numPoints; ++i) {
       int const anchor = colliderFeatureIndices[i];
-      Real3 const anchorPosition =
-          collider.referencePositions[anchor] + Real3{
-                                                    colliderDisplacements[kSpaceDim3 * anchor],
-                                                    colliderDisplacements[kSpaceDim3 * anchor + 1],
-                                                    colliderDisplacements[kSpaceDim3 * anchor + 2]};
+      Real3 const anchorPosition = collider.VertexPosition(colliderDisplacements, anchor);
       Real3 const relative =
           colliderFromColliding.TransformPoint(positionsInColliding[i]) - anchorPosition;
       outPosColliding[i] = relative;
@@ -196,8 +196,9 @@ void QueryRimlsCollider(
         continue;
       }
 
-      // Two-sided shell: the contact distance is |d| - thickness.
-      real const side = distance < 0_r ? -1_r : 1_r;
+      // Two-sided shell: the contact distance is |d| - thickness. One-sided boundary of a volume:
+      // the contact distance is d, negative inside.
+      real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
       real const contactDistance = side * distance - thickness;
       if (!(contactDistance < tolerance)) {
         continue;
@@ -221,7 +222,7 @@ void QueryRimlsCollider(
         for (int d = 0; d < kSpaceDim3; ++d) {
           Real3 const column =
               worldFromCollider.GetRotation() * Real3{jac[0][d], jac[1][d], jac[2][d]};
-          rowInds.push_back(kSpaceDim3 * vertexIndices[v] + d);
+          rowInds.push_back(kSpaceDim3 * collider.VertexNode(vertexIndices[v]) + d);
           rowJac.push_back(Load<kSpaceDim3, Vec4r>(&column[0]));
         }
       }
@@ -241,16 +242,11 @@ void InitializeOnce(entt::registry& reg) {
   ecs::RegisterComponent<TagDeformableFrictionAnchors>(reg);
 }
 
-void Enable(
+static void EnableForShell(
     entt::registry& reg,
     entt::entity e,
-    experimental::ImlsColliderParams const& params,
+    rimls::RimlsParams const& rimlsParams,
     Error& error) {
-  MOCHI_ERROR_IF_NOT(
-      reg.all_of<TagShellActor>(e),
-      error,
-      "IMLS colliders are only supported for shell actors.");
-  MOCHI_ERROR_RETURN(error);
   MOCHI_ERROR_IF_NOT(
       reg.all_of<TagUsePointCloudContact>(e),
       error,
@@ -264,11 +260,6 @@ void Enable(
       error,
       "IMLS colliders require a nodal point cloud: leave colliderTriangleElementType unset.");
   MOCHI_ERROR_RETURN(error);
-  MOCHI_ERROR_IF_NOT(
-      params.sigmaR > 0_r && params.sigmaN > 0_r,
-      error,
-      "IMLS collider sigmaR and sigmaN must be positive.");
-  MOCHI_ERROR_RETURN(error);
 
   // A sample at the edge of the contact range must still have vertices in its support.
   auto const& pointCloudParams = reg.get<CPointCloudColliderParams const>(e);
@@ -276,19 +267,123 @@ void Enable(
       pointCloudParams.radius +
       reg.get<CContactParams const>(e).GetPenaltyThresholdDist(/*addPadding*/ true);
   MOCHI_ERROR_IF_NOT(
-      params.radius > contactRange,
+      rimlsParams.radius > contactRange,
       error,
       "IMLS collider radius must exceed the point-cloud radius plus the penalty threshold.");
   MOCHI_ERROR_RETURN(error);
 
   TriangularMesh const& mesh = *reg.get<CTriangularMesh const>(e).mesh;
-  auto& collider = reg.emplace_or_replace<CRimlsCollider>(
+  reg.emplace_or_replace<CRimlsCollider>(
       e,
-      rimls::RimlsParams{.radius = params.radius, .sigmaR = params.sigmaR, .sigmaN = params.sigmaN},
+      rimlsParams,
       mesh.GetNodeCoordinates(),
       mesh.GetElementConnectivity(),
+      /*vertexNodes=*/Span<int const>{},
+      /*twoSided=*/true,
       pointCloudParams.spatialHashLoadFactor);
-  UpdateRimlsCollider(reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e), collider);
+}
+
+static void EnableForSoft(
+    entt::registry& reg,
+    entt::entity e,
+    rimls::RimlsParams const& rimlsParams,
+    Error& error) {
+  bool const isRomOrNested = reg.any_of<TagRomActor, TagNestedSoftActor>(e);
+  MOCHI_ERROR_IF(
+      isRomOrNested, error, "IMLS colliders are not supported for ROM or nested soft actors.");
+  MOCHI_ERROR_RETURN(error);
+  bool const hasOtherSurface = reg.any_of<TagHasDeepFlowCollider, TagUseDeformableContactSkin>(e);
+  MOCHI_ERROR_IF(
+      hasOtherSurface,
+      error,
+      "IMLS colliders are not supported for soft actors with a deep flow or a contact skin.");
+  MOCHI_ERROR_RETURN(error);
+  auto const* colliderInfo = reg.try_get<CColliderInfo const>(e);
+  MOCHI_ERROR_IF_NOT(
+      colliderInfo && colliderInfo->type == ColliderType::Sdf,
+      error,
+      "IMLS colliders require a soft actor with ColliderType::Sdf.");
+  MOCHI_ERROR_RETURN(error);
+
+  // A sample at the edge of the contact range must still have vertices in its support.
+  real const contactRange =
+      reg.get<CContactParams const>(e).GetPenaltyThresholdDist(/*addPadding*/ true);
+  MOCHI_ERROR_IF_NOT(
+      rimlsParams.radius > contactRange,
+      error,
+      "IMLS collider radius must exceed the penalty threshold.");
+  MOCHI_ERROR_RETURN(error);
+
+  // The surface is the boundary of the tetrahedral mesh, on its boundary nodes only: interior nodes
+  // have no normal. Vertices are the boundary nodes in increasing order, so the DoF indices of a
+  // contact's Jacobian row stay sorted like its vertices.
+  TetrahedralMesh const& tetMesh = *reg.get<CTetrahedralMesh const>(e).mesh;
+  Span<Int3 const> const boundaryFaces = tetMesh.GetBoundaryFacesConnectivity();
+  MOCHI_ERROR_IF(boundaryFaces.empty(), error, "The tetrahedral mesh has no boundary faces.");
+  MOCHI_ERROR_RETURN(error);
+  Span<Real3 const> const nodeCoordinates = tetMesh.GetNodeCoordinates();
+  DynamicArray<int> vertexOfNode;
+  vertexOfNode.resize(isize(nodeCoordinates), -1);
+  for (Int3 const& face : boundaryFaces) {
+    for (int k = 0; k < 3; ++k) {
+      vertexOfNode[face[k]] = 0;
+    }
+  }
+  DynamicArray<int> vertexNodes;
+  DynamicArray<Real3> vertexPositions;
+  for (int node = 0; node < isize(vertexOfNode); ++node) {
+    if (vertexOfNode[node] >= 0) {
+      vertexOfNode[node] = isize(vertexNodes);
+      vertexNodes.push_back(node);
+      vertexPositions.push_back(nodeCoordinates[node]);
+    }
+  }
+  DynamicArray<Int3> triangles;
+  triangles.reserve(isize(boundaryFaces));
+  for (Int3 const& face : boundaryFaces) {
+    triangles.push_back(Int3{vertexOfNode[face[0]], vertexOfNode[face[1]], vertexOfNode[face[2]]});
+  }
+
+  // Same load factor as the default for point-cloud colliders.
+  real const spatialHashLoadFactor = PointCloudColliderParams{}.spatialHashLoadFactor;
+  reg.emplace_or_replace<CRimlsCollider>(
+      e,
+      rimlsParams,
+      MakeConstSpan(vertexPositions),
+      MakeConstSpan(triangles),
+      MakeConstSpan(vertexNodes),
+      /*twoSided=*/false,
+      spatialHashLoadFactor);
+}
+
+void Enable(
+    entt::registry& reg,
+    entt::entity e,
+    experimental::ImlsColliderParams const& params,
+    Error& error) {
+  bool const isShell = reg.all_of<TagShellActor>(e);
+  MOCHI_ERROR_IF_NOT(
+      isShell || reg.all_of<TagSoftActor>(e),
+      error,
+      "IMLS colliders are only supported for shell and soft actors.");
+  MOCHI_ERROR_RETURN(error);
+  MOCHI_ERROR_IF_NOT(
+      params.sigmaR > 0_r && params.sigmaN > 0_r,
+      error,
+      "IMLS collider sigmaR and sigmaN must be positive.");
+  MOCHI_ERROR_RETURN(error);
+
+  rimls::RimlsParams const rimlsParams{
+      .radius = params.radius, .sigmaR = params.sigmaR, .sigmaN = params.sigmaN};
+  if (isShell) {
+    EnableForShell(reg, e, rimlsParams, error);
+  } else {
+    EnableForSoft(reg, e, rimlsParams, error);
+  }
+  MOCHI_ERROR_RETURN(error);
+
+  UpdateRimlsCollider(
+      reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e), reg.get<CRimlsCollider>(e));
   // Contacts are positioned relative to their anchor vertex, which follows the material.
   reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
 }
