@@ -72,6 +72,9 @@ struct RimlsParams {
  * @param[out] outGradNormals Optional: ∂d/∂n_k, 1-to-1 with centers, or empty
  * to skip.
  *
+ * @param[out] outWeights Optional: normalized robust weights w_k / Σ w, 1-to-1 with centers, or
+ * empty to skip. They sum to one, and are zero for points outside the support.
+ *
  * @return False, with all outputs zero, if no point is within the support
  * radius of x.
  *
@@ -87,7 +90,8 @@ bool EvaluateRimls(
     real& outDistance,
     Real3& outGradX,
     Span<Real3> outGradCenters = {},
-    Span<Real3> outGradNormals = {});
+    Span<Real3> outGradNormals = {},
+    Span<real> outWeights = {});
 
 /**
  * @brief RIMLS surface of a deforming triangle mesh, whose points are the mesh
@@ -151,7 +155,51 @@ class RimlsMesh {
       DynamicArray<int>* outVertexIndices = nullptr,
       DynamicArray<Real3>* outVertexGrads = nullptr) const;
 
+  /**
+   * @brief Evaluates the contact fields of a query point against the surface, in the form that
+   * the contact pipeline uses for deformable colliders: a material point of the collider under
+   * the contact, and the Jacobian of its position with respect to the vertex positions.
+   *
+   * The material point is the weighted average c* = Σ ŵ_k c_k of the vertices in the support,
+   * with the normalized robust weights ŵ_k. Its Jacobian with respect to vertex j is the 3x3 matrix
+   *
+   *   M_j = ŵ_j (I - ĝ ĝᵀ) - ĝ (∂d/∂p_j)ᵀ / |g|,   g = ∂d/∂x,  ĝ = g / |g|.
+   *
+   * Tangentially the material point follows the weighted average of the vertices (with the weights
+   * held fixed), which defines the slip that friction acts on. Along the normal it reproduces the
+   * exact gradient of the distance: for vertex displacements δp_j, the distance changes by
+   * -g · Σ_j M_j δp_j = Σ_j ∂d/∂p_j · δp_j. The matrices sum to the identity, so a rigid
+   * translation of the mesh moves the material point with it.
+   *
+   * @param[out] outMaterialPoint The material point c*.
+   * @param[out] outVertexIndices Vertices the contact depends on, sorted and unique.
+   * @param[out] outVertexJacs M_j of each vertex in outVertexIndices, 1-to-1, row-major.
+   *
+   * @return False if no candidate is within the support radius of x, or the gradient vanishes.
+   */
+  bool EvaluateContact(
+      Real3 const& x,
+      Span<int const> candidates,
+      RimlsParams const& params,
+      real& outDistance,
+      Real3& outGradX,
+      Real3& outMaterialPoint,
+      DynamicArray<int>& outVertexIndices,
+      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const;
+
  private:
+  // Evaluates the distance and gradients; optionally returns the normalized robust weights of the
+  // vertices kept in _scratchIndices.
+  bool EvaluateImpl(
+      Real3 const& x,
+      Span<int const> candidates,
+      RimlsParams const& params,
+      real& outDistance,
+      Real3& outGradX,
+      DynamicArray<int>* outVertexIndices,
+      DynamicArray<Real3>* outVertexGrads,
+      bool wantWeights) const;
+
   DynamicArray<Int3> _triangles;
   // Incident triangles of each vertex, in CSR format.
   DynamicArray<int> _incidentOffsets;
@@ -169,6 +217,8 @@ class RimlsMesh {
   mutable DynamicArray<Real3> _scratchGradCenters;
   mutable DynamicArray<Real3> _scratchGradNormals;
   mutable DynamicArray<int> _scratchIndices;
+  mutable DynamicArray<real> _scratchWeights;
+  mutable DynamicArray<Real3> _scratchVertexGrads;
 };
 
 } // namespace mochi::rimls

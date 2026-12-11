@@ -59,8 +59,13 @@ bool EvaluateRimls(
     real& outDistance,
     Real3& outGradX,
     Span<Real3> outGradCenters,
-    Span<Real3> outGradNormals) {
+    Span<Real3> outGradNormals,
+    Span<real> outWeights) {
   MOCHI_ASSERT(centers.size() == normals.size(), "Centers and normals must be 1-to-1.");
+  MOCHI_ASSERT(
+      outWeights.empty() || outWeights.size() == centers.size(),
+      "outWeights must be empty or 1-to-1 with centers.");
+  std::fill(outWeights.begin(), outWeights.end(), 0_r);
   MOCHI_ASSERT(
       outGradCenters.empty() || outGradCenters.size() == centers.size(),
       "outGradCenters must be empty or 1-to-1 with centers.");
@@ -133,6 +138,11 @@ bool EvaluateRimls(
     return false;
   }
   double const d = A / B;
+  if (!outWeights.empty()) {
+    for (size_t k = 0; k < numPoints; ++k) {
+      outWeights[k] = real(terms[k].w / B);
+    }
+  }
 
   // Reverse pass 2. d̄ = 1.
   double const barA = 1.0 / B;
@@ -259,6 +269,88 @@ bool RimlsMesh::Evaluate(
     Real3& outGradX,
     DynamicArray<int>* outVertexIndices,
     DynamicArray<Real3>* outVertexGrads) const {
+  return EvaluateImpl(
+      x,
+      candidates,
+      params,
+      outDistance,
+      outGradX,
+      outVertexIndices,
+      outVertexGrads,
+      false);
+}
+
+bool RimlsMesh::EvaluateContact(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    real& outDistance,
+    Real3& outGradX,
+    Real3& outMaterialPoint,
+    DynamicArray<int>& outVertexIndices,
+    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const {
+  outMaterialPoint = Real3{};
+  outVertexJacs.clear();
+  if (!EvaluateImpl(
+          x,
+          candidates,
+          params,
+          outDistance,
+          outGradX,
+          &outVertexIndices,
+          &_scratchVertexGrads,
+          true)) {
+    outVertexIndices.clear();
+    return false;
+  }
+  D3 const g = ToD(outGradX);
+  double const gNorm = Norm(g);
+  if (!(gNorm > 0.0)) {
+    outVertexIndices.clear();
+    return false;
+  }
+  D3 const gHat = g / gNorm;
+
+  // Normal part: -ĝ (∂d/∂p_j)ᵀ / |g|
+  outVertexJacs.resize(outVertexIndices.size());
+  for (size_t i = 0; i < outVertexIndices.size(); ++i) {
+    D3 const row = ToD(_scratchVertexGrads[i]) / gNorm;
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        outVertexJacs[i][r][c] = real(-gHat[r] * row[c]);
+      }
+    }
+  }
+
+  // Tangential part ŵ_j (I - ĝ ĝᵀ), and the material point Σ ŵ_j c_j. The vertices in the support
+  // are a subset of outVertexIndices, which is sorted.
+  D3 materialPoint = {};
+  for (size_t p = 0; p < _scratchIndices.size(); ++p) {
+    int const k = _scratchIndices[p];
+    double const w = double(_scratchWeights[p]);
+    materialPoint += w * ToD(_positions[k]);
+    auto const it = std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), k);
+    MOCHI_ASSERT_VERBOSE(it != outVertexIndices.end() && *it == k);
+    auto& jac = outVertexJacs[it - outVertexIndices.begin()];
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        jac[r][c] += real(w * ((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]));
+      }
+    }
+  }
+  outMaterialPoint = ToR(materialPoint);
+  return true;
+}
+
+bool RimlsMesh::EvaluateImpl(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    real& outDistance,
+    Real3& outGradX,
+    DynamicArray<int>* outVertexIndices,
+    DynamicArray<Real3>* outVertexGrads,
+    bool wantWeights) const {
   MOCHI_ASSERT(
       (outVertexIndices == nullptr) == (outVertexGrads == nullptr),
       "Request both vertex indices and gradients, or neither.");
@@ -285,6 +377,7 @@ bool RimlsMesh::Evaluate(
   size_t const numPoints = _scratchIndices.size();
   _scratchGradCenters.resize(wantVertexGrads ? numPoints : 0);
   _scratchGradNormals.resize(wantVertexGrads ? numPoints : 0);
+  _scratchWeights.resize(wantWeights ? numPoints : 0);
   if (!EvaluateRimls(
           x,
           MakeConstSpan(_scratchCenters),
@@ -293,7 +386,8 @@ bool RimlsMesh::Evaluate(
           outDistance,
           outGradX,
           MakeSpan(_scratchGradCenters),
-          MakeSpan(_scratchGradNormals))) {
+          MakeSpan(_scratchGradNormals),
+          MakeSpan(_scratchWeights))) {
     return false;
   }
   if (!wantVertexGrads) {

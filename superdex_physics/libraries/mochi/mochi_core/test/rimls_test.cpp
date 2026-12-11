@@ -309,3 +309,62 @@ TEST(RimlsMesh, CandidatesOutsideSupportAreIgnored) {
       d,
       grad));
 }
+
+TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
+  DynamicArray<Real3> positions;
+  DynamicArray<Int3> tris;
+  MakeGridMesh(8, 0.15_r, positions, tris);
+  int const numVertices = static_cast<int>(positions.size());
+  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
+  mesh.UpdatePositions(MakeConstSpan(positions));
+  DynamicArray<int> const candidates = AllIndices(numVertices);
+  RimlsParams const params{.radius = 0.4_r, .sigmaR = 0.3_r, .sigmaN = 0.5_r};
+  Real3 const x = {0.05_r, 0.12_r, 0.14_r};
+
+  real d = 0_r;
+  Real3 grad;
+  DynamicArray<int> gradIndices;
+  DynamicArray<Real3> vertexGrads;
+  ASSERT_TRUE(
+      mesh.Evaluate(x, MakeConstSpan(candidates), params, d, grad, &gradIndices, &vertexGrads));
+
+  real dContact = 0_r;
+  Real3 gradContact;
+  Real3 materialPoint;
+  DynamicArray<int> indices;
+  DynamicArray<NdArray<real, 3, 3>> jacs;
+  ASSERT_TRUE(mesh.EvaluateContact(
+      x,
+      MakeConstSpan(candidates),
+      params,
+      dContact,
+      gradContact,
+      materialPoint,
+      indices,
+      jacs));
+  EXPECT_EQ(d, dContact);
+  ExpectNear3(grad, gradContact, 0_r, "grad");
+  ASSERT_EQ(indices.size(), gradIndices.size());
+  ASSERT_EQ(indices.size(), jacs.size());
+
+  // -gᵀ M_j = ∂d/∂p_j, and Σ_j M_j = I.
+  NdArray<real, 3, 3> sum = {};
+  for (size_t i = 0; i < indices.size(); ++i) {
+    EXPECT_EQ(indices[i], gradIndices[i]);
+    Real3 gTM;
+    for (int c = 0; c < 3; ++c) {
+      gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
+    }
+    ExpectNear3(vertexGrads[i], gTM, 1e-4_r, "normal part");
+    sum += jacs[i];
+  }
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      EXPECT_NEAR(sum[r][c], r == c ? 1_r : 0_r, 1e-4_r);
+    }
+  }
+
+  // The material point lies in the support, near the surface under the query point.
+  EXPECT_LT(Norm(materialPoint - x), params.radius);
+  EXPECT_NEAR(Dot(x - materialPoint, Normalize(grad)), d, 2e-2_r);
+}
