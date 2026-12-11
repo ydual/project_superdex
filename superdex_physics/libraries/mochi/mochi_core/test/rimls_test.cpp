@@ -17,6 +17,7 @@
 #include <mochi_core/contact/rimls.h>
 #include <mochi_core/utils/math_utils.h>
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -330,7 +331,7 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
 
   real dContact = 0_r;
   Real3 gradContact;
-  Real3 materialPoint;
+  int anchor = -1;
   DynamicArray<int> indices;
   DynamicArray<NdArray<real, 3, 3>> jacs;
   ASSERT_TRUE(mesh.EvaluateContact(
@@ -339,7 +340,7 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
       params,
       dContact,
       gradContact,
-      materialPoint,
+      anchor,
       indices,
       jacs));
   EXPECT_EQ(d, dContact);
@@ -364,7 +365,19 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
     }
   }
 
-  // The material point lies in the support, near the surface under the query point.
-  EXPECT_LT(Norm(materialPoint - x), params.radius);
-  EXPECT_NEAR(Dot(x - materialPoint, Normalize(grad)), d, 2e-2_r);
+  // The anchor is a vertex in the support that the contact depends on.
+  ASSERT_GE(anchor, 0);
+  EXPECT_LT(Norm(positions[anchor] - x), params.radius);
+  EXPECT_TRUE(std::binary_search(indices.begin(), indices.end(), anchor));
+
+  // Tangentially, only the anchor moves the material point.
+  Real3 const gHat = Normalize(grad);
+  Real3 const t = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
+  for (size_t i = 0; i < indices.size(); ++i) {
+    Real3 tTM;
+    for (int c = 0; c < 3; ++c) {
+      tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
+    }
+    ExpectNear3(indices[i] == anchor ? t : Real3{}, tTM, 1e-4_r, "tangential part");
+  }
 }

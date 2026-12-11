@@ -415,6 +415,14 @@ struct ContactDetectionResult {
    */
   DynamicArray<ColliderJacDofs> jacWorldFromDofs = {};
 
+  /**
+   * @brief Variable-width alternative to @ref jacWorldFromDofs, for deformable colliders whose
+   * contacts depend on more DoFs than ColliderJacDofs holds.
+   * @note Empty, or one row per entry of sampleIndices, in which case jacWorldFromDofs is empty and
+   * @ref ndofs is at least the widest row.
+   */
+  WideColliderJacDofs jacWorldFromDofsWide = {};
+
   /** @brief Number of DoFs in the mapping Jacobians. */
   int ndofs = 0;
 
@@ -498,6 +506,10 @@ struct ContactDetectionResult {
     MOCHI_ASSERT_EMPTY_ONE_OR_FULL(jacColliderFromWorld);
     MOCHI_ASSERT_EMPTY_ONE_OR_FULL(jacColliderFromWorldStageStart);
     MOCHI_ASSERT_EMPTY_OR_FULL(jacWorldFromDofs);
+    MOCHI_ASSERT_VERBOSE(
+        jacWorldFromDofsWide.empty() ||
+            (jacWorldFromDofs.empty() &&
+             jacWorldFromDofsWide.NumRows() == static_cast<int>(sampleIndices.size())));
     MOCHI_ASSERT_EMPTY_OR_FULL(forcePerUnitArea);
     MOCHI_ASSERT_EMPTY_OR_FULL(colliderIntegrationWeights);
     MOCHI_ASSERT_EMPTY_OR_FULL(colliderFeatureIndices);
@@ -519,6 +531,7 @@ struct ContactDetectionResult {
     jacColliderFromWorld.clear();
     jacColliderFromWorldStageStart.clear();
     jacWorldFromDofs.clear();
+    jacWorldFromDofsWide.clear();
     culledPositionsBuffer.clear();
     culledIndicesBuffer.clear();
     forcePerUnitArea.clear();

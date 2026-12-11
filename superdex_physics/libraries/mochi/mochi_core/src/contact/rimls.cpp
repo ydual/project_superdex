@@ -277,7 +277,7 @@ bool RimlsMesh::Evaluate(
       outGradX,
       outVertexIndices,
       outVertexGrads,
-      false);
+      nullptr);
 }
 
 bool RimlsMesh::EvaluateContact(
@@ -286,27 +286,26 @@ bool RimlsMesh::EvaluateContact(
     RimlsParams const& params,
     real& outDistance,
     Real3& outGradX,
-    Real3& outMaterialPoint,
+    int& outAnchorVertex,
     DynamicArray<int>& outVertexIndices,
     DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const {
-  outMaterialPoint = Real3{};
+  outAnchorVertex = -1;
   outVertexJacs.clear();
-  if (!EvaluateImpl(
-          x,
-          candidates,
-          params,
-          outDistance,
-          outGradX,
-          &outVertexIndices,
-          &_scratchVertexGrads,
-          true)) {
-    outVertexIndices.clear();
-    return false;
-  }
+  DynamicArray<Real3> vertexGrads;
+  bool const found = EvaluateImpl(
+      x,
+      candidates,
+      params,
+      outDistance,
+      outGradX,
+      &outVertexIndices,
+      &vertexGrads,
+      &outAnchorVertex);
   D3 const g = ToD(outGradX);
   double const gNorm = Norm(g);
-  if (!(gNorm > 0.0)) {
+  if (!found || !(gNorm > 0.0)) {
     outVertexIndices.clear();
+    outAnchorVertex = -1;
     return false;
   }
   D3 const gHat = g / gNorm;
@@ -314,7 +313,7 @@ bool RimlsMesh::EvaluateContact(
   // Normal part: -ĝ (∂d/∂p_j)ᵀ / |g|
   outVertexJacs.resize(outVertexIndices.size());
   for (size_t i = 0; i < outVertexIndices.size(); ++i) {
-    D3 const row = ToD(_scratchVertexGrads[i]) / gNorm;
+    D3 const row = ToD(vertexGrads[i]) / gNorm;
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
         outVertexJacs[i][r][c] = real(-gHat[r] * row[c]);
@@ -322,23 +321,17 @@ bool RimlsMesh::EvaluateContact(
     }
   }
 
-  // Tangential part ŵ_j (I - ĝ ĝᵀ), and the material point Σ ŵ_j c_j. The vertices in the support
-  // are a subset of outVertexIndices, which is sorted.
-  D3 materialPoint = {};
-  for (size_t p = 0; p < _scratchIndices.size(); ++p) {
-    int const k = _scratchIndices[p];
-    double const w = double(_scratchWeights[p]);
-    materialPoint += w * ToD(_positions[k]);
-    auto const it = std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), k);
-    MOCHI_ASSERT_VERBOSE(it != outVertexIndices.end() && *it == k);
-    auto& jac = outVertexJacs[it - outVertexIndices.begin()];
-    for (int r = 0; r < 3; ++r) {
-      for (int c = 0; c < 3; ++c) {
-        jac[r][c] += real(w * ((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]));
-      }
+  // Tangential part (I - ĝ ĝᵀ), on the anchor vertex. outVertexIndices is sorted, and holds the
+  // anchor, which is in the support.
+  auto const it =
+      std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), outAnchorVertex);
+  MOCHI_ASSERT(it != outVertexIndices.end() && *it == outAnchorVertex);
+  auto& anchorJac = outVertexJacs[it - outVertexIndices.begin()];
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      anchorJac[r][c] += real((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]);
     }
   }
-  outMaterialPoint = ToR(materialPoint);
   return true;
 }
 
@@ -350,7 +343,7 @@ bool RimlsMesh::EvaluateImpl(
     Real3& outGradX,
     DynamicArray<int>* outVertexIndices,
     DynamicArray<Real3>* outVertexGrads,
-    bool wantWeights) const {
+    int* outAnchorVertex) const {
   MOCHI_ASSERT(
       (outVertexIndices == nullptr) == (outVertexGrads == nullptr),
       "Request both vertex indices and gradients, or neither.");
@@ -359,53 +352,65 @@ bool RimlsMesh::EvaluateImpl(
     outVertexGrads->clear();
   }
 
-  // Keep the candidates within the support, with a valid normal.
+  // Keep the candidates within the support, with a valid normal. The scratch is local, so that
+  // concurrent evaluations don't share state.
   real const h2 = params.radius * params.radius;
-  _scratchIndices.clear();
-  _scratchCenters.clear();
-  _scratchNormals.clear();
+  DynamicArray<int> supportIndices;
+  DynamicArray<Real3> centers;
+  DynamicArray<Real3> normals;
   for (int const k : candidates) {
     MOCHI_ASSERT_VERBOSE(k >= 0 && k < NumVertices());
     if (_normalLengths[k] > 0_r && NormSqr(x - _positions[k]) < h2) {
-      _scratchIndices.push_back(k);
-      _scratchCenters.push_back(_positions[k]);
-      _scratchNormals.push_back(_normals[k]);
+      supportIndices.push_back(k);
+      centers.push_back(_positions[k]);
+      normals.push_back(_normals[k]);
     }
   }
 
   bool const wantVertexGrads = (outVertexIndices != nullptr);
-  size_t const numPoints = _scratchIndices.size();
-  _scratchGradCenters.resize(wantVertexGrads ? numPoints : 0);
-  _scratchGradNormals.resize(wantVertexGrads ? numPoints : 0);
-  _scratchWeights.resize(wantWeights ? numPoints : 0);
+  size_t const numPoints = supportIndices.size();
+  DynamicArray<Real3> gradCenters(wantVertexGrads ? numPoints : 0);
+  DynamicArray<Real3> gradNormals(wantVertexGrads ? numPoints : 0);
+  DynamicArray<real> weights(outAnchorVertex ? numPoints : 0);
   if (!EvaluateRimls(
           x,
-          MakeConstSpan(_scratchCenters),
-          MakeConstSpan(_scratchNormals),
+          MakeConstSpan(centers),
+          MakeConstSpan(normals),
           params,
           outDistance,
           outGradX,
-          MakeSpan(_scratchGradCenters),
-          MakeSpan(_scratchGradNormals),
-          MakeSpan(_scratchWeights))) {
+          MakeSpan(gradCenters),
+          MakeSpan(gradNormals),
+          MakeSpan(weights))) {
     return false;
+  }
+  if (outAnchorVertex) {
+    // Ties go to the lowest vertex index, so the anchor doesn't depend on the candidate order.
+    size_t best = 0;
+    for (size_t p = 1; p < numPoints; ++p) {
+      if (weights[p] > weights[best] ||
+          (weights[p] == weights[best] && supportIndices[p] < supportIndices[best])) {
+        best = p;
+      }
+    }
+    *outAnchorVertex = supportIndices[best];
   }
   if (!wantVertexGrads) {
     return true;
   }
 
   // Chain the gradients to the vertex positions, then merge duplicate vertices.
-  DynamicArray<int>& indices = *outVertexIndices;
-  DynamicArray<Real3>& grads = *outVertexGrads;
+  DynamicArray<int> indices;
+  DynamicArray<Real3> grads;
   Span<Real3 const> const pos = MakeConstSpan(_positions);
   for (size_t p = 0; p < numPoints; ++p) {
-    int const k = _scratchIndices[p];
+    int const k = supportIndices[p];
     indices.push_back(k);
-    grads.push_back(_scratchGradCenters[p]);
+    grads.push_back(gradCenters[p]);
 
     // n = u / |u|  =>  ū = (I - n nᵀ) n̄ / |u|
     D3 const n = ToD(_normals[k]);
-    D3 const barN = ToD(_scratchGradNormals[p]);
+    D3 const barN = ToD(gradNormals[p]);
     D3 const barU = (barN - Dot(n, barN) * n) / double(_normalLengths[k]);
 
     // u = Σ (p1 - p0) × (p2 - p0) over the incident triangles.
@@ -429,18 +434,14 @@ bool RimlsMesh::EvaluateImpl(
   DynamicArray<int> order(indices.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int a, int b) { return indices[a] < indices[b]; });
-  DynamicArray<int> mergedIndices;
-  DynamicArray<Real3> mergedGrads;
   for (int const o : order) {
-    if (!mergedIndices.empty() && mergedIndices.back() == indices[o]) {
-      mergedGrads.back() += grads[o];
+    if (!outVertexIndices->empty() && outVertexIndices->back() == indices[o]) {
+      outVertexGrads->back() += grads[o];
     } else {
-      mergedIndices.push_back(indices[o]);
-      mergedGrads.push_back(grads[o]);
+      outVertexIndices->push_back(indices[o]);
+      outVertexGrads->push_back(grads[o]);
     }
   }
-  indices = std::move(mergedIndices);
-  grads = std::move(mergedGrads);
   return true;
 }
 

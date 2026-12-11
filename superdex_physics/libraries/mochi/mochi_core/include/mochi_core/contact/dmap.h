@@ -832,6 +832,39 @@ class DMapInverse final : public DMapImpl {
 
     // Compute Jacobians dref_ddofs = - dref_ddef * ddef_ddofs, and copy per-contact DoF indices
     int const dl = (_query->jacColliderFromWorld.size() == 1 ? 0 : 1);
+
+    // Variable-width Jacobians: each contact fills the leading columns of its row. The remaining
+    // columns are zero and repeat the row's first DoF triplet, as padded contact-skin rows do.
+    if (!_query->jacWorldFromDofsWide.empty()) {
+      MOCHI_ASSERT(!_sharedDofs, "Variable-width collider Jacobians have per-contact DoFs.");
+      auto const& wide = _query->jacWorldFromDofsWide;
+      MOCHI_ASSERT_VERBOSE(wide.NumRows() == outJacY.nContacts);
+      int constexpr kMinWideContactsPerTask = 64;
+      ParallelForN(
+          "DMapInverse::WriteJacobianSliceWide",
+          outJacY.nContacts,
+          kMinWideContactsPerTask,
+          [&](int i) {
+            int const nDoFs = outJacY.nDoFsInternal;
+            Span<int const> const rowInds = wide.RowInds(i);
+            Span<Vec4r const> const rowJac = wide.RowJac(i);
+            int const rowSize = isize(rowInds);
+            MOCHI_ASSERT_VERBOSE(rowSize >= 3 && rowSize <= nDoFs);
+            MOCHI_ASSERT_VERBOSE(rowSize % 3 == 0 && nDoFs % 3 == 0, "Rows hold whole nodes.");
+            auto const jacColliderFromWorldT = Transpose3x3(_query->jacColliderFromWorld[i * dl]);
+            auto jacY = outJacY.Jac(i);
+            Span<int> const inds = outJacY.Inds(i);
+            for (int j = 0; j < rowSize; j++) {
+              jacY.Col(j) = AsColumnVectorView<3>(DotVecMat3x3(-rowJac[j], jacColliderFromWorldT));
+              inds[j] = _offset + rowInds[j];
+            }
+            for (int j = rowSize; j < nDoFs; j++) {
+              jacY.Col(j) = AsColumnVectorView<3>(Vec4r(0_r));
+              inds[j] = _offset + rowInds[(j - rowSize) % 3];
+            }
+          });
+      return;
+    }
     // About 20 μs per task at about 40 ns per contact with 9 DoFs (empirical).
     int constexpr kMinContactsPerTask = 512;
     ParallelForN(

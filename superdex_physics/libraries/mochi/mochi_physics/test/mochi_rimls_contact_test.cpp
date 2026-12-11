@@ -1,0 +1,168 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <mochi_core/geometry/triangular_mesh.h>
+#include <mochi_core/utils/container_utils.h>
+#include <mochi_physics/mochi_physics.h>
+#include <mochi_physics/mochi_physics_experimental.h>
+#include <mochi_physics/src/mochi_rimls_contact.h>
+#include "mochi_core/test/mochi_test_helpers.h"
+#include "mochi_physics_test_fixture.h"
+
+#include <gtest/gtest.h>
+
+#include <limits>
+
+using namespace mochi;
+using namespace mochi::experimental;
+
+namespace {
+
+// Two initially flat shells, one hovering just above the other, whose boundary is pinned. Both
+// shells have IMLS colliders, so each detects contact against the other's smooth surface.
+class MochiRimlsShellContactScene : public test::MochiSceneTestBase {
+ protected:
+  Actor* _bottomActor = nullptr;
+  Actor* _topActor = nullptr;
+
+ public:
+  static constexpr real kScale = 1_r;
+  static constexpr int kN = MOCHI_DEBUG ? 8 : 16;
+  static constexpr real kEdge = kScale / kN;
+  static constexpr real kGravityMagnitude = MOCHI_DEBUG ? 5_r : 10_r;
+  static constexpr real kBcEps = 1e-3_r;
+  // Half thickness of the shells.
+  static constexpr real kContactRadius = 0.5_r * kEdge;
+  static constexpr real kContactPenalty = 1e7_r;
+  static constexpr real kImlsRadius = 2.5_r * kEdge;
+  // Begin slightly out of range of the contact forces.
+  static constexpr real kSeparationDistance = 3_r * kContactRadius;
+
+  ShellActorParams MakeShellParams() {
+    auto&& [coordinates, connectivity] =
+        UniformSquareTriangularMeshData(Int2{kN, kN}, Real2{kScale, kScale});
+    ShellActorParams params;
+    params.shape = _scene->GetContext()->CreateTriMeshShape(
+        Flatten(MakeSpan(coordinates)),
+        Flatten(MakeSpan(connectivity)),
+        ErrorAssert{});
+    params.pointCloudCollider.radius = kContactRadius;
+    params.pointCloudCollider.selfContact = false;
+    params.contact.penaltyCoefficient = kContactPenalty;
+    return params;
+  }
+
+  void SetUp() override {
+    test::MochiSceneTestBase::SetUp();
+    _scene->SetGravity(Real3{0_r, 0_r, -kGravityMagnitude});
+
+    _bottomActor = CreateShellActor(_scene, MakeShellParams(), ErrorAssert{});
+    ConstrainNodesByPosition(
+        _bottomActor,
+        [](int, Real3 const& x) -> bool {
+          return (Abs(x[0]) > 0.5_r * kScale - kBcEps) || (Abs(x[1]) > 0.5_r * kScale - kBcEps);
+        },
+        ErrorAssert{});
+
+    ShellActorParams topParams = MakeShellParams();
+    topParams.worldFromLocal.SetTranslation(Real3{0_r, 0_r, kSeparationDistance});
+    _topActor = CreateShellActor(_scene, topParams, ErrorAssert{});
+
+    ImlsColliderParams const imlsParams{.radius = kImlsRadius};
+    EnableImlsCollider(_bottomActor, imlsParams, ErrorAssert{});
+    EnableImlsCollider(_topActor, imlsParams, ErrorAssert{});
+  }
+
+  void TearDown() override {
+    _scene->DestroyActor(_bottomActor);
+    _scene->DestroyActor(_topActor);
+    test::MochiSceneTestBase::TearDown();
+  }
+};
+
+} // namespace
+
+TEST_F(MochiRimlsShellContactScene, EnableEmplacesCollider) {
+  auto& reg = GetRegistry();
+  EXPECT_TRUE(reg.all_of<CRimlsCollider>(GetEntity(_bottomActor)));
+  EXPECT_TRUE(reg.all_of<CRimlsCollider>(GetEntity(_topActor)));
+}
+
+TEST_F(MochiRimlsShellContactScene, EnableRejectsInvalidParams) {
+  // The support must reach beyond the contact range.
+  Error error;
+  EnableImlsCollider(_topActor, ImlsColliderParams{.radius = 0.5_r * kContactRadius}, error);
+  EXPECT_FALSE(error.IsOK());
+
+  Error errorSigma;
+  EnableImlsCollider(
+      _topActor,
+      ImlsColliderParams{.radius = kImlsRadius, .sigmaR = 0_r},
+      errorSigma);
+  EXPECT_FALSE(errorSigma.IsOK());
+
+  Error errorActor;
+  EnableImlsCollider(nullptr, ImlsColliderParams{.radius = kImlsRadius}, errorActor);
+  EXPECT_FALSE(errorActor.IsOK());
+}
+
+TEST_F(MochiRimlsShellContactScene, TopShellRestsOnBottomShell) {
+  constexpr real kTimeInterval = 10_r;
+  constexpr int kNumSteps = 8 * kN;
+  constexpr real kTimeStep = kTimeInterval / (real)kNumSteps;
+
+  DynamicArray<Real3> const initialNodesTop = test::GetWorldNodePositions(*_topActor, kSpaceDim3);
+  for (int i = 0; i < kNumSteps; ++i) {
+    _scene->Step(kTimeStep);
+  }
+
+  DynamicArray<Real3> const nodesBottom = test::GetWorldNodePositions(*_bottomActor, kSpaceDim3);
+  DynamicArray<Real3> const nodesTop = test::GetWorldNodePositions(*_topActor, kSpaceDim3);
+  ASSERT_EQ(nodesBottom.size(), nodesTop.size());
+
+  // The two meshes are the same grid, so nodes correspond: the top shell stays above the bottom
+  // one everywhere, and doesn't drift sideways.
+  real minGap = std::numeric_limits<real>::infinity();
+  Real3 avgDisplacementTop{};
+  for (int i = 0; i < isize(nodesTop); ++i) {
+    ASSERT_TRUE(IsFinite(nodesTop[i][2]) && IsFinite(nodesBottom[i][2]));
+    minGap = Min(minGap, nodesTop[i][2] - nodesBottom[i][2]);
+    avgDisplacementTop += nodesTop[i] - initialNodesTop[i];
+  }
+  avgDisplacementTop = avgDisplacementTop * (1_r / (real)isize(nodesTop));
+
+  // Contact starts when a sample is within the half thickness of the other shell's surface. The
+  // penalty lets the top shell sink into that band somewhat, but not pass through.
+  EXPECT_GT(minGap, 0.5_r * kContactRadius) << "Top shell sank into the bottom shell";
+  // The top shell fell from its initial height, and came to rest on the bottom shell.
+  EXPECT_LT(avgDisplacementTop[2], 0_r);
+  EXPECT_LT(minGap, kSeparationDistance + kContactRadius);
+  constexpr real kMaxDrift = 0.1_r * kContactRadius;
+  EXPECT_LT(Abs(avgDisplacementTop[0]), kMaxDrift);
+  EXPECT_LT(Abs(avgDisplacementTop[1]), kMaxDrift);
+
+  // The contact forces on the two shells are equal and opposite, and carry the top shell's weight.
+  _bottomActor->RegisterQuery(QueryType::TotalContactForce, test::ExpectOK{});
+  _topActor->RegisterQuery(QueryType::TotalContactForce, test::ExpectOK{});
+  _scene->Step(kTimeStep);
+  Real3 const bottomForce = _bottomActor->GetContactForceWorld(test::ExpectOK{});
+  Real3 const topForce = _topActor->GetContactForceWorld(test::ExpectOK{});
+  EXPECT_GT(topForce[2], 0_r) << "The top shell is not supported by contact";
+  real const forceScale = Abs(topForce[2]);
+  for (int axis = 0; axis < kSpaceDim3; ++axis) {
+    EXPECT_NEAR(bottomForce[axis] + topForce[axis], 0_r, 1e-3_r * forceScale) << "axis " << axis;
+  }
+}

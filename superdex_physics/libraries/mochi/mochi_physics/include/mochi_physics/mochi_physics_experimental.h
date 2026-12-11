@@ -616,6 +616,47 @@ struct McKibbenActuatorParams {
 */
 
 /**
+ * @brief [Experimental] Parameters of the IMLS surface of a shell collider.
+ *
+ * @see EnableImlsCollider
+ */
+struct ImlsColliderParams {
+  /**
+   * @brief Support radius of the surface: a contact depends on the shell vertices within this
+   * distance of the colliding point. 2 to 3 times the largest edge length of the shell's mesh is a
+   * good start. Must exceed the point-cloud radius plus the penalty threshold distance.
+   */
+  real radius = 0_r;
+
+  /// @brief Scale of the residual weight, relative to the radius. Smaller values are more robust
+  /// to points on other parts of the surface, at the cost of smoothness.
+  real sigmaR = 0.5_r;
+
+  /// @brief Scale of the normal weight. 0.5 keeps sharp features, 1.5 smooths them.
+  real sigmaN = 1_r;
+};
+
+/**
+ * @brief [Experimental] Makes other actors detect contact with a shell actor against a smooth
+ * implicit surface through its vertices, instead of against the spheres of its point cloud.
+ *
+ * The surface is the robust implicit moving least squares (RIMLS) surface of Du et al., "Robust and
+ * Artefact-Free Deformable Contact with Smooth Surface Representations" (2024). The shell is
+ * two-sided, with the point-cloud radius as its half thickness. The contact response (penalty,
+ * friction and damping) is the same as for other colliders.
+ *
+ * @warning Experimental. Self-contact of the shell is not supported with an IMLS collider: it
+ * yields no contacts. With ExperimentalEvalParams::explicitNormals, contacts with the surface have
+ * no friction or damping.
+ *
+ * @param[in] actor Shell actor with ColliderType::PointCloud, and with
+ * PointCloudColliderParams::colliderTriangleElementType unset.
+ * @param[in] params Parameters of the surface.
+ * @param[in,out] error Error status. Check @ref Error::IsOK for success.
+ */
+MOCHI_API void EnableImlsCollider(Actor* actor, ImlsColliderParams const& params, Error& error);
+
+/**
  * @brief Set force/torque and target pose on specific DoFs or links with various control modes.
  *
  * @details This function supports 4 control modes:

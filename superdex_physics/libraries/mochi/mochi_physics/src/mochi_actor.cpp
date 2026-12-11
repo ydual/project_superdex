@@ -34,6 +34,7 @@
 #include "mochi_point_cloud_contact.h"
 #include "mochi_query.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_shell.h"
 #include "mochi_simulation.h"
@@ -2676,6 +2677,20 @@ void experimental::SetArticulatedForceAndTargetPose(
   MOCHI_ERROR_RETURN(error);
   // The target and force setters called here wake the actor.
   actorImpl->SetArticulatedForceAndTargetPose(target, controlTypes, dofOrLinkIndices, error);
+}
+
+void experimental::EnableImlsCollider(
+    Actor* actor,
+    ImlsColliderParams const& params,
+    Error& error) {
+  MOCHI_ERROR_IF(!actor, error, "Invalid actor");
+  MOCHI_ERROR_RETURN(error);
+  auto* actorImpl = dynamic_cast<ActorInterfaceImpl*>(actor);
+  MOCHI_ERROR_IF(!actorImpl, error, "Invalid actor implementation");
+  MOCHI_ERROR_RETURN(error);
+  rimls_contact::Enable(actorImpl->reg, actorImpl->e, params, error);
+  MOCHI_ERROR_RETURN(error);
+  actorImpl->WakeUp();
 }
 
 int experimental::AddLinearTransmission(

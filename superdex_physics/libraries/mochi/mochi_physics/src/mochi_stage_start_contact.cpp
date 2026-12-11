@@ -223,7 +223,9 @@ static void AddPerCollisionMissingStageStartContacts(
     current.colliderIntegrationWeights.reserve(newSize);
     current.colliderFeatureIndices.reserve(newSize);
   }
-  if (isMappedCollider || isPointCloudCollider) {
+  // Colliders with variable-width Jacobians (RIMLS surfaces) store them in jacWorldFromDofsWide.
+  bool const hasWideJacs = !stageStart.jacWorldFromDofsWide.empty();
+  if ((isMappedCollider || isPointCloudCollider) && !hasWideJacs) {
     current.jacWorldFromDofs.reserve(newSize);
   }
 
@@ -232,6 +234,10 @@ static void AddPerCollisionMissingStageStartContacts(
     current.isSdfGradUnitary = stageStart.isSdfGradUnitary;
     current.isNormalCollidingUnitary = stageStart.isNormalCollidingUnitary;
     current.ndofs = stageStart.ndofs;
+  }
+  if (hasWideJacs) {
+    // The appended rows may be wider than the current ones.
+    current.ndofs = Max(current.ndofs, stageStart.ndofs);
   }
 
   // Append missing stage-start contacts.
@@ -255,7 +261,11 @@ static void AddPerCollisionMissingStageStartContacts(
           stageStart.colliderIntegrationWeights[contactIdx]);
       current.colliderFeatureIndices.push_back(stageStart.colliderFeatureIndices[contactIdx]);
     }
-    if (isMappedCollider || isPointCloudCollider) {
+    if (hasWideJacs) {
+      current.jacWorldFromDofsWide.AppendRow(
+          stageStart.jacWorldFromDofsWide.RowInds(contactIdx),
+          stageStart.jacWorldFromDofsWide.RowJac(contactIdx));
+    } else if (isMappedCollider || isPointCloudCollider) {
       current.jacWorldFromDofs.push_back(stageStart.jacWorldFromDofs[contactIdx]);
     }
   }

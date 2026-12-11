@@ -29,6 +29,7 @@
 #include "mochi_linear_contact_skin.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_scene_recorder.h"
 #include "mochi_shell.h"
@@ -501,7 +502,8 @@ static void QueryBasicShape(
     int* /* outNDofs */,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* /* outMapJac */,
-    DynamicArray<ColliderJacDofs>* /* outDofsJac */) {
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // Run the query.
   auto const colliderShape = reg.get<T const>(collider).shape;
   auto const collidingFromCollider = Invert(worldFromColliding) * worldFromCollider;
@@ -536,7 +538,8 @@ static void QueryMesh(
     int* /* outNDofs */,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* /* outMapJac */,
-    DynamicArray<ColliderJacDofs>* /* outDofsJac */) {
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // Run the query
   auto const& meshCollider = reg.get<CMeshCollider const>(collider);
   auto const collidingFromCollider = Invert(worldFromColliding) * worldFromCollider;
@@ -572,7 +575,8 @@ static void QuerySdf(
     int* outNDofs,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* outMapJac,
-    DynamicArray<ColliderJacDofs>* outDofsJac) {
+    DynamicArray<ColliderJacDofs>* outDofsJac,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // The SDF frame may be different than the Collider frame, e.g. they may differ by the rigid
   // transform for ROM colliders.
   TransformRT worldFromSdf = worldFromCollider;
@@ -655,7 +659,7 @@ static void QueryPointCloud(
     TransformRT const& worldFromCollider,
     Span<Real3 const> positionsInColliding,
     Span<int const> indicesToQuery,
-    ContactDetectionParams const& /* params */,
+    ContactDetectionParams const& detectionParams,
     Span<int const> colliderFeatureIndices,
     DynamicArray<int>& outIndices,
     DynamicArray<int>* outColliderFeatureIndices,
@@ -665,10 +669,35 @@ static void QueryPointCloud(
     int* outNDofs,
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outMapJac,
-    DynamicArray<ColliderJacDofs>* outDofsJac) {
+    DynamicArray<ColliderJacDofs>* outDofsJac,
+    WideColliderJacDofs* outDofsJacWide) {
   MOCHI_ASSERT(
       kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart,
       "QueryPointCloud assumes TimeStep::Current or TimeStep::StageStart");
+
+  // Point-cloud colliders with a RIMLS surface use their own narrow phase.
+  if (auto const* rimlsCollider = reg.try_get<CRimlsCollider const>(collider)) {
+    QueryRimlsCollider(
+        *rimlsCollider,
+        reg.get<CFinalDisplacementRef<kTimeStep>>(collider).value,
+        /*thickness=*/reg.get<CPointCloudColliderParams>(collider).radius,
+        /*selfContact=*/colliding == collider,
+        worldFromColliding,
+        worldFromCollider,
+        positionsInColliding,
+        detectionParams.tolerance,
+        colliderFeatureIndices,
+        outIndices,
+        outColliderFeatureIndices,
+        outContacts,
+        outSdf,
+        outIsSdfGradUnitary,
+        outNDofs,
+        outColliderIntegrationWeights,
+        outMapJac,
+        outDofsJacWide);
+    return;
+  }
   MOCHI_ASSERT_VERBOSE(
       colliderFeatureIndices.empty() == (outColliderFeatureIndices != nullptr),
       "Provide or request collider features, but not both or neither.");
@@ -1313,7 +1342,8 @@ static void DetectCollisionsWithSingleCollider(
       &outResult.ndofs,
       &outResult.colliderIntegrationWeights,
       &outResult.jacColliderFromWorld,
-      &outResult.jacWorldFromDofs);
+      &outResult.jacWorldFromDofs,
+      &outResult.jacWorldFromDofsWide);
 
   // If the collider is a ROM with a rigid transform layer, add the rigid Jacobians.
   if (!outResult.sampleIndices.empty() && /*isContactMapped*/ (outResult.ndofs > 0) &&
@@ -1391,7 +1421,8 @@ static void EvalStageStartContactWithSingleCollider(
         nullptr, /* outNdofs: registered in the detection pass, no need to update */
         nullptr, /* outColliderIntegrationWeights: registered in the detection pass */
         &outResult.jacColliderFromWorldStageStart,
-        nullptr /* outDofsJac: registered in the detection pass, no need to update */);
+        nullptr, /* outDofsJac: registered in the detection pass, no need to update */
+        nullptr /* outDofsJacWide: likewise */);
 
     MOCHI_ASSERT_VERBOSE(
         isSdfGradUnitary == outResult.isSdfGradUnitary, "Inconsistent isSdfGradUnitary flags");
@@ -5824,6 +5855,14 @@ void mochi::CollisionDetectionPipeline(entt::registry& reg, CIslandDescendants c
     ecs::ScheduleInvokeForEach(
         sem, "UpdateSpatialHashTable", &UpdateSpatialHashTable<kTimeStep>, reg, actors);
   }
+
+  // Likewise for the RIMLS surfaces of shell colliders.
+  ecs::ScheduleInvokeForEach(
+      sem,
+      "UpdateRimlsCollider",
+      &UpdateRimlsCollider<kTimeStep>,
+      reg,
+      descendants.shellActors);
 
   // The above must complete before collision detection can start.
   sem.Wait();
