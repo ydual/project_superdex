@@ -1,0 +1,353 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <mochi_core/contact/rimls.h>
+
+#include <mochi_core/utils/debug.h>
+#include <mochi_core/utils/math_utils.h>
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace mochi::rimls {
+
+namespace {
+
+using D3 = Double3;
+
+D3 ToD(Real3 const& v) {
+  return D3{double(v[0]), double(v[1]), double(v[2])};
+}
+
+Real3 ToR(D3 const& v) {
+  return Real3{real(v[0]), real(v[1]), real(v[2])};
+}
+
+// Per-point quantities of the evaluation, kept for the reverse pass.
+struct PointTerms {
+  D3 r; // x - c
+  D3 n;
+  double s = 0.0;   // r·n
+  double a = 0.0;   // 1 - |r|²/h², clamped to [0, 1]
+  double phi = 0.0; // a⁴
+  double g = 0.0;   // ∇φ = g r, g = -8 a³ / h²
+  double e = 0.0;   // exp(-(s - f0)²/(σr h)² - |n - ∇f0|²/σn²)
+  double w = 0.0;   // φ e
+};
+
+} // namespace
+
+bool EvaluateRimls(
+    Real3 const& xIn,
+    Span<Real3 const> centers,
+    Span<Real3 const> normals,
+    RimlsParams const& params,
+    real& outDistance,
+    Real3& outGradX,
+    Span<Real3> outGradCenters,
+    Span<Real3> outGradNormals) {
+  MOCHI_ASSERT(centers.size() == normals.size(), "Centers and normals must be 1-to-1.");
+  MOCHI_ASSERT(
+      outGradCenters.empty() || outGradCenters.size() == centers.size(),
+      "outGradCenters must be empty or 1-to-1 with centers.");
+  MOCHI_ASSERT(
+      outGradNormals.empty() || outGradNormals.size() == centers.size(),
+      "outGradNormals must be empty or 1-to-1 with centers.");
+  MOCHI_ASSERT(params.radius > 0_r && params.sigmaR > 0_r && params.sigmaN > 0_r);
+
+  outDistance = 0_r;
+  outGradX = Real3{};
+  std::fill(outGradCenters.begin(), outGradCenters.end(), Real3{});
+  std::fill(outGradNormals.begin(), outGradNormals.end(), Real3{});
+
+  size_t const numPoints = centers.size();
+  double const h2 = double(params.radius) * double(params.radius);
+  double const invSr2 = 1.0 / (double(params.sigmaR) * double(params.sigmaR) * h2);
+  double const invSn2 = 1.0 / (double(params.sigmaN) * double(params.sigmaN));
+  D3 const x = ToD(xIn);
+
+  DynamicArray<PointTerms> terms(numPoints);
+
+  // Forward pass 1: IMLS distance f0 and its gradient v = ∇f0.
+  double W = 0.0; // Σ φ
+  double F = 0.0; // Σ φ s
+  D3 GW = {};     // Σ ∇φ
+  D3 GF = {};     // Σ ∇φ s
+  D3 N = {};      // Σ φ n
+  for (size_t k = 0; k < numPoints; ++k) {
+    PointTerms& t = terms[k];
+    t.r = x - ToD(centers[k]);
+    t.n = ToD(normals[k]);
+    t.s = Dot(t.r, t.n);
+    double const q = Dot(t.r, t.r);
+    if (q >= h2) {
+      continue; // Outside the support: all of a, φ, g and w stay zero.
+    }
+    t.a = 1.0 - q / h2;
+    double const a2 = t.a * t.a;
+    t.phi = a2 * a2;
+    t.g = -8.0 * a2 * t.a / h2;
+    W += t.phi;
+    F += t.phi * t.s;
+    GW += t.g * t.r;
+    GF += (t.g * t.s) * t.r;
+    N += t.phi * t.n;
+  }
+  if (!(W > 0.0)) {
+    return false;
+  }
+  double const f0 = F / W;
+  D3 const v = (GF - f0 * GW + N) / W;
+
+  // Forward pass 2: robust weights and the RIMLS distance d = A / B.
+  double A = 0.0;
+  double B = 0.0;
+  for (PointTerms& t : terms) {
+    if (t.phi == 0.0) {
+      continue;
+    }
+    double const res = t.s - f0;
+    D3 const m = t.n - v;
+    t.e = std::exp(-res * res * invSr2 - Dot(m, m) * invSn2);
+    t.w = t.phi * t.e;
+    A += t.w * t.s;
+    B += t.w;
+  }
+  if (!(B > 0.0)) {
+    // All robust weights underflowed. Falling back to f0 would make d
+    // discontinuous, so report no surface instead.
+    return false;
+  }
+  double const d = A / B;
+
+  // Reverse pass 2. d̄ = 1.
+  double const barA = 1.0 / B;
+  double const barB = -d / B;
+  double barF0 = 0.0;
+  D3 barV = {};
+  // Adjoints per point accumulated below.
+  DynamicArray<double> barS(numPoints, 0.0);
+  DynamicArray<double> barPhi(numPoints, 0.0);
+  DynamicArray<D3> barN(numPoints, D3{});
+  for (size_t k = 0; k < numPoints; ++k) {
+    PointTerms const& t = terms[k];
+    if (t.phi == 0.0) {
+      continue;
+    }
+    double const barW = barA * t.s + barB;
+    barS[k] += barA * t.w;
+    barPhi[k] += barW * t.e;
+    double const barLogE = barW * t.w; // ∂/∂(exponent) of w = φ exp(·)
+    double const res = t.s - f0;
+    D3 const m = t.n - v;
+    double const barRes = barLogE * (-2.0 * res * invSr2);
+    D3 const barM = (barLogE * (-2.0 * invSn2)) * m;
+    barS[k] += barRes;
+    barF0 -= barRes;
+    barN[k] += barM;
+    barV -= barM;
+  }
+
+  // Reverse pass 1: v = (GF - f0 GW + N) / W, f0 = F / W.
+  D3 const barGF = barV / W;
+  D3 const barGW = (-f0 / W) * barV;
+  D3 const barNsum = barV / W;
+  barF0 += -Dot(GW, barV) / W;
+  double barW = -Dot(v, barV) / W;
+  double const barF = barF0 / W;
+  barW += -f0 * barF0 / W;
+
+  D3 barX = {};
+  for (size_t k = 0; k < numPoints; ++k) {
+    PointTerms const& t = terms[k];
+    if (t.phi == 0.0) {
+      continue;
+    }
+    double barPhiK = barPhi[k] + barW + barF * t.s + Dot(barNsum, t.n);
+    double barSK = barS[k] + barF * t.phi;
+    double const rDotBarGF = Dot(barGF, t.r);
+    double const barG = Dot(barGW, t.r) + t.s * rDotBarGF;
+    barSK += t.g * rDotBarGF;
+    D3 barR = t.g * barGW + (t.g * t.s) * barGF;
+    D3 barNK = barN[k] + t.phi * barNsum;
+
+    // s = r·n
+    barR += barSK * t.n;
+    barNK += barSK * t.r;
+
+    // φ = a⁴, g = -8 a³ / h², a = 1 - r·r / h²
+    double const barAK = barPhiK * 4.0 * t.a * t.a * t.a + barG * (-24.0 * t.a * t.a / h2);
+    barR += (-2.0 * barAK / h2) * t.r;
+
+    // r = x - c
+    barX += barR;
+    if (!outGradCenters.empty()) {
+      outGradCenters[k] = ToR(-barR);
+    }
+    if (!outGradNormals.empty()) {
+      outGradNormals[k] = ToR(barNK);
+    }
+  }
+
+  outDistance = real(d);
+  outGradX = ToR(barX);
+  return true;
+}
+
+RimlsMesh::RimlsMesh(int numVertices, Span<Int3 const> triangles)
+    : _triangles(triangles.begin(), triangles.end()) {
+  MOCHI_ASSERT(numVertices >= 0);
+  _incidentOffsets.resize(numVertices + 1, 0);
+  for (Int3 const& tri : _triangles) {
+    for (int i = 0; i < 3; ++i) {
+      MOCHI_ASSERT(tri[i] >= 0 && tri[i] < numVertices, "Triangle vertex index out of range.");
+      ++_incidentOffsets[tri[i] + 1];
+    }
+  }
+  std::partial_sum(_incidentOffsets.begin(), _incidentOffsets.end(), _incidentOffsets.begin());
+  _incidentTriangles.resize(_incidentOffsets.back());
+  DynamicArray<int> cursor(_incidentOffsets.begin(), _incidentOffsets.end() - 1);
+  for (int t = 0; t < static_cast<int>(_triangles.size()); ++t) {
+    for (int i = 0; i < 3; ++i) {
+      _incidentTriangles[cursor[_triangles[t][i]]++] = t;
+    }
+  }
+  _positions.resize(numVertices, Real3{});
+  _normals.resize(numVertices, Real3{});
+  _normalLengths.resize(numVertices, 0_r);
+}
+
+static D3 TriangleCross(Span<Real3 const> positions, Int3 const& tri) {
+  D3 const p0 = ToD(positions[tri[0]]);
+  return Cross(ToD(positions[tri[1]]) - p0, ToD(positions[tri[2]]) - p0);
+}
+
+void RimlsMesh::UpdatePositions(Span<Real3 const> positions) {
+  MOCHI_ASSERT(positions.size() == _positions.size(), "Wrong number of vertex positions.");
+  std::copy(positions.begin(), positions.end(), _positions.begin());
+  Span<Real3 const> const pos = MakeConstSpan(_positions);
+  for (int i = 0; i < NumVertices(); ++i) {
+    D3 u = {};
+    for (int j = _incidentOffsets[i]; j < _incidentOffsets[i + 1]; ++j) {
+      u += TriangleCross(pos, _triangles[_incidentTriangles[j]]);
+    }
+    double const len = Norm(u);
+    _normalLengths[i] = real(len);
+    _normals[i] = len > 0.0 ? ToR(u / len) : Real3{};
+  }
+}
+
+bool RimlsMesh::Evaluate(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    real& outDistance,
+    Real3& outGradX,
+    DynamicArray<int>* outVertexIndices,
+    DynamicArray<Real3>* outVertexGrads) const {
+  MOCHI_ASSERT(
+      (outVertexIndices == nullptr) == (outVertexGrads == nullptr),
+      "Request both vertex indices and gradients, or neither.");
+  if (outVertexIndices) {
+    outVertexIndices->clear();
+    outVertexGrads->clear();
+  }
+
+  // Keep the candidates within the support, with a valid normal.
+  real const h2 = params.radius * params.radius;
+  _scratchIndices.clear();
+  _scratchCenters.clear();
+  _scratchNormals.clear();
+  for (int const k : candidates) {
+    MOCHI_ASSERT_VERBOSE(k >= 0 && k < NumVertices());
+    if (_normalLengths[k] > 0_r && NormSqr(x - _positions[k]) < h2) {
+      _scratchIndices.push_back(k);
+      _scratchCenters.push_back(_positions[k]);
+      _scratchNormals.push_back(_normals[k]);
+    }
+  }
+
+  bool const wantVertexGrads = (outVertexIndices != nullptr);
+  size_t const numPoints = _scratchIndices.size();
+  _scratchGradCenters.resize(wantVertexGrads ? numPoints : 0);
+  _scratchGradNormals.resize(wantVertexGrads ? numPoints : 0);
+  if (!EvaluateRimls(
+          x,
+          MakeConstSpan(_scratchCenters),
+          MakeConstSpan(_scratchNormals),
+          params,
+          outDistance,
+          outGradX,
+          MakeSpan(_scratchGradCenters),
+          MakeSpan(_scratchGradNormals))) {
+    return false;
+  }
+  if (!wantVertexGrads) {
+    return true;
+  }
+
+  // Chain the gradients to the vertex positions, then merge duplicate vertices.
+  DynamicArray<int>& indices = *outVertexIndices;
+  DynamicArray<Real3>& grads = *outVertexGrads;
+  Span<Real3 const> const pos = MakeConstSpan(_positions);
+  for (size_t p = 0; p < numPoints; ++p) {
+    int const k = _scratchIndices[p];
+    indices.push_back(k);
+    grads.push_back(_scratchGradCenters[p]);
+
+    // n = u / |u|  =>  ū = (I - n nᵀ) n̄ / |u|
+    D3 const n = ToD(_normals[k]);
+    D3 const barN = ToD(_scratchGradNormals[p]);
+    D3 const barU = (barN - Dot(n, barN) * n) / double(_normalLengths[k]);
+
+    // u = Σ (p1 - p0) × (p2 - p0) over the incident triangles.
+    for (int j = _incidentOffsets[k]; j < _incidentOffsets[k + 1]; ++j) {
+      Int3 const& tri = _triangles[_incidentTriangles[j]];
+      D3 const p0 = ToD(pos[tri[0]]);
+      D3 const e1 = ToD(pos[tri[1]]) - p0;
+      D3 const e2 = ToD(pos[tri[2]]) - p0;
+      D3 const barE1 = Cross(e2, barU);
+      D3 const barE2 = Cross(barU, e1);
+      indices.push_back(tri[0]);
+      grads.push_back(ToR(-(barE1 + barE2)));
+      indices.push_back(tri[1]);
+      grads.push_back(ToR(barE1));
+      indices.push_back(tri[2]);
+      grads.push_back(ToR(barE2));
+    }
+  }
+
+  // Merge duplicates, sorted by vertex index.
+  DynamicArray<int> order(indices.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) { return indices[a] < indices[b]; });
+  DynamicArray<int> mergedIndices;
+  DynamicArray<Real3> mergedGrads;
+  for (int const o : order) {
+    if (!mergedIndices.empty() && mergedIndices.back() == indices[o]) {
+      mergedGrads.back() += grads[o];
+    } else {
+      mergedIndices.push_back(indices[o]);
+      mergedGrads.push_back(grads[o]);
+    }
+  }
+  indices = std::move(mergedIndices);
+  grads = std::move(mergedGrads);
+  return true;
+}
+
+} // namespace mochi::rimls
