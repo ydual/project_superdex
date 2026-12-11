@@ -4815,6 +4815,23 @@ static void AssembleContactPairRanges(
         if (reportsNonPotential) {
           nonPotential.ResizeNoInit(numContacts, true, true, false);
         }
+        // The stage-start gradient of contacts with a deforming RIMLS surface has terms that the
+        // contact Jacobians miss (see AssembleRimlsStageStartGradient).
+        CRimlsCollider const* rimlsCollider = nullptr;
+        CRimlsCollider::FrozenContacts const* rimlsFrozen = nullptr;
+        if constexpr (kGradTarget == GradTarget::Previous) {
+          rimlsCollider = assemRes ? reg.try_get<CRimlsCollider const>(entity1) : nullptr;
+          rimlsFrozen = (rimlsCollider && rimlsCollider->frozen)
+              ? rimlsCollider->FindFrozenContacts(entity0)
+              : nullptr;
+          if (rimlsFrozen) {
+            response.dEnergyDDistanceStageStart.resize_noinit(numContacts);
+            response.dEnergyDGradStageStart.resize_noinit(numContacts);
+          } else {
+            response.dEnergyDDistanceStageStart.clear();
+            response.dEnergyDGradStageStart.clear();
+          }
+        }
         ComputeCollisionResponseRange<kGradTarget>(
             pairWork.pointRange,
             query,
@@ -4828,6 +4845,24 @@ static void AssembleContactPairRanges(
             response,
             reportsNonPotential ? &nonPotential : nullptr,
             taskTrustMargin);
+        // With the RIMLS stage-start gradient, the colliding Jacobians map the gradient wrt the
+        // sample, which replaces the force, and the gradient wrt the vertices is added here.
+        Span<ContactJac const*> responseJacs = jacs;
+        if (rimlsFrozen &&
+            AssembleRimlsStageStartGradient(
+                *rimlsCollider,
+                *rimlsFrozen,
+                query,
+                pairWork.pointRange,
+                samples.weights,
+                reg.get<CFinalDisplacementRef<TimeStep::Current> const>(entity1).value,
+                reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(entity1).value,
+                reg.get<CDofOffset const>(entity1).dofsOffset,
+                response,
+                taskRes)) {
+          responseJacs = pair.UsesLinearElementMap() ? Span<ContactJac const*>{}
+                                                     : jacs.subspan(0, pair.numCollidingJacs);
+        }
         auto const assembleResponse = [&](CollisionResponseResult const& anyResponse,
                                           double* obj,
                                           ColumnVectorView<real> res,
@@ -4843,7 +4878,7 @@ static void AssembleContactPairRanges(
                 reg.get<CDofOffset const>(entity0).dofsOffset,
                 pairWork.pointRange,
                 anyResponse,
-                jacs,
+                responseJacs,
                 &taskLocalAlloc,
                 {.outObj = obj,
                  .outRes = res,
@@ -4856,14 +4891,14 @@ static void AssembleContactPairRanges(
           }
           // Mapped pairs hold only collider Jacobians here, none for async, and their energy is
           // assembled above.
-          if (!pair.UsesLinearElementMap() || !jacs.empty()) {
+          if (!pair.UsesLinearElementMap() || !responseJacs.empty()) {
             AssembleCollisionResponseRange(
                 pairWork.pointRange,
                 query,
                 anyResponse,
                 samples.weights,
-                jacs,
-                pair.numCollidingJacs,
+                responseJacs,
+                Min(pair.numCollidingJacs, isize(responseJacs)),
                 &taskLocalAlloc,
                 pair.UsesLinearElementMap() ? nullptr : obj,
                 res,

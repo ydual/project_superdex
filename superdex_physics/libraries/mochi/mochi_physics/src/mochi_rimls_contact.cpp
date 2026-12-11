@@ -362,6 +362,211 @@ void ExpandBoundsToRimlsSurface(CRimlsCollider const& collider, CBoundingVolume&
   outBounds.localShape = ExpandShape(outBounds.localShape, collider.params.radius);
 }
 
+// Stage-start derivatives of a contact at stage-start sample position x (see RimlsStageStartJacobian),
+// by central finite differences of the stage-start surface, which scratch holds and gets back.
+// False if the surface is not defined at x.
+static bool ComputeRimlsStageStartJacobian(
+    CRimlsCollider const& collider,
+    rimls::RimlsMesh& scratch,
+    Real3 const& x,
+    RimlsStageStartJacobian& out) {
+  rimls::RimlsParams const& params = collider.params;
+  DynamicArray<int> candidates;
+  collider.hashTableStageStart.IteratePointsNearPosition(
+      x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  std::sort(candidates.begin(), candidates.end());
+  real distance = 0_r;
+  Real3 grad;
+  DynamicArray<Real3> vertexGrads;
+  if (candidates.empty() ||
+      !scratch.Evaluate(
+          x, MakeConstSpan(candidates), params, distance, grad, &out.vertices, &vertexGrads)) {
+    return false;
+  }
+  // The weights are nonzero in the support only, where the distance depends on the vertices.
+  int const numVertices = isize(out.vertices);
+  DynamicArray<int> pointVertices;
+  DynamicArray<real> pointWeights;
+  auto weightsAt = [&](Real3 const& at, DynamicArray<real>& outWeights) {
+    outWeights.clear();
+    outWeights.resize(numVertices, 0_r);
+    if (!scratch.MaterialPoint(at, MakeConstSpan(candidates), params, pointVertices, pointWeights)) {
+      return;
+    }
+    for (int k = 0; k < isize(pointVertices); ++k) {
+      auto const it = std::lower_bound(out.vertices.begin(), out.vertices.end(), pointVertices[k]);
+      MOCHI_ASSERT_VERBOSE(it != out.vertices.end() && *it == pointVertices[k]);
+      if (it != out.vertices.end() && *it == pointVertices[k]) {
+        outWeights[static_cast<int>(it - out.vertices.begin())] = pointWeights[k];
+      }
+    }
+  };
+  weightsAt(x, out.weights);
+
+  // The distance is |d| - thickness on a two-sided surface: its derivatives take the side of d.
+  real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+  int const numColumns = out.NumColumns();
+  out.dDistance.resize_noinit(numColumns);
+  out.dGrad.resize_noinit(numColumns);
+  out.dWeights.resize_noinit(numVertices * numColumns);
+  real const h = (MOCHI_USE_DOUBLE_PRECISION ? 1e-5_r : 1e-2_r) * params.radius;
+  DynamicArray<real> weightsPlus;
+  DynamicArray<real> weightsMinus;
+  // Evaluates the surface at x moved by dx, with the scratch surface as it is.
+  auto evaluate = [&](Real3 const& at, real& outDistance, Real3& outGrad, DynamicArray<real>& w) {
+    outDistance = 0_r;
+    outGrad = {};
+    scratch.Evaluate(at, MakeConstSpan(candidates), params, outDistance, outGrad);
+    weightsAt(at, w);
+  };
+  for (int variable = 0; variable <= numVertices; ++variable) {
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      real distancePlus = 0_r;
+      real distanceMinus = 0_r;
+      Real3 gradPlus;
+      Real3 gradMinus;
+      if (variable == 0) {
+        Real3 delta = {};
+        delta[c] = h;
+        evaluate(x + delta, distancePlus, gradPlus, weightsPlus);
+        evaluate(x - delta, distanceMinus, gradMinus, weightsMinus);
+      } else {
+        int const vertex = out.vertices[variable - 1];
+        Real3 const position = scratch.Positions()[vertex];
+        Real3 moved = position;
+        moved[c] = position[c] + h;
+        scratch.SetPosition(vertex, moved);
+        evaluate(x, distancePlus, gradPlus, weightsPlus);
+        moved[c] = position[c] - h;
+        scratch.SetPosition(vertex, moved);
+        evaluate(x, distanceMinus, gradMinus, weightsMinus);
+        scratch.SetPosition(vertex, position);
+      }
+      int const column = kSpaceDim3 * variable + c;
+      real const scale = 0.5_r / h;
+      out.dDistance[column] = side * scale * (distancePlus - distanceMinus);
+      out.dGrad[column] = side * scale * (gradPlus - gradMinus);
+      for (int k = 0; k < numVertices; ++k) {
+        out.dWeights[k * numColumns + column] = scale * (weightsPlus[k] - weightsMinus[k]);
+      }
+    }
+  }
+  return true;
+}
+
+// Sets the stage-start derivatives of the frozen contacts of a surface.
+static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e) {
+  auto& collider = reg.get<CRimlsCollider>(e);
+  rimls::RimlsMesh scratch = collider.meshStageStart;
+  for (auto& contacts : collider.frozenContacts) {
+    contacts.stageStartJacobians.clear();
+    contacts.stageStartJacobianIndices.clear();
+    contacts.stageStartJacobianIndices.resize(isize(contacts.inContact), -1);
+    // The contacts of the stage start that the current detection misses are added to the current
+    // ones (see AddMissingStageStartCollisions): they need the derivatives too.
+    DynamicArray<int> needed(contacts.inContact.begin(), contacts.inContact.end());
+    auto addStageStart = [&](auto const* collisions) {
+      if (!collisions) {
+        return;
+      }
+      for (ActiveCollision const& collision : *collisions) {
+        if (collision.colliderEntity == e) {
+          for (int const sample : collision.collisionResult.sampleIndices) {
+            needed[sample] = 1;
+          }
+        }
+      }
+    };
+    addStageStart(
+        reg.try_get<CActiveCollisions</*kIsSync*/ false, TimeStep::StageStart>>(contacts.colliding));
+    addStageStart(
+        reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::StageStart>>(contacts.colliding));
+    RimlsSampleFrame const frame =
+        GetRimlsSampleFrame<TimeStep::StageStart>(reg, contacts.colliding, e);
+    for (int sample = 0; sample < isize(contacts.inContact); ++sample) {
+      if (needed[sample] == 0) {
+        continue;
+      }
+      RimlsStageStartJacobian jacobian;
+      if (ComputeRimlsStageStartJacobian(collider, scratch, frame(sample), jacobian)) {
+        contacts.stageStartJacobianIndices[sample] = isize(contacts.stageStartJacobians);
+        contacts.stageStartJacobians.push_back(std::move(jacobian));
+      }
+    }
+  }
+}
+
+bool AssembleRimlsStageStartGradient(
+    CRimlsCollider const& collider,
+    CRimlsCollider::FrozenContacts const& frozen,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<real const> intWeights,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    int colliderDofsOffset,
+    CollisionResponseResult& inOutResponse,
+    ColumnVectorView<real> outRes) {
+  int const numContacts = isize(query.sampleIndices);
+  if (isize(inOutResponse.dEnergyDGradStageStart) != numContacts ||
+      isize(query.sdfInfoStageStart.grad) != numContacts) {
+    return false;
+  }
+  for (int s : pointRange) {
+    if (!frozen.FindStageStartJacobian(query.sampleIndices[s])) {
+      return false;
+    }
+  }
+  DynamicArray<real> columnGrad;
+  DynamicArray<real> slipWeights;
+  for (int s : pointRange) {
+    int const sample = query.sampleIndices[s];
+    RimlsStageStartJacobian const& jacobian = *frozen.FindStageStartJacobian(sample);
+    int const numVertices = isize(jacobian.vertices);
+    int const numColumns = jacobian.NumColumns();
+    real const dDistance = inOutResponse.dEnergyDDistanceStageStart[s];
+    Real3 const dGrad = inOutResponse.dEnergyDGradStageStart[s];
+    // The force is minus the gradient wrt the stage-start position, with the distance term along
+    // the gradient of the distance: the gradient wrt the relative displacement p - p0 is the rest.
+    Real3 const dRel = inOutResponse.force[s] + dDistance * query.sdfInfoStageStart.grad[s];
+    // p - p0 = x - x0 - Σ_k w_k (v_k - v0_k): its derivative wrt w_k.
+    slipWeights.resize_noinit(numVertices);
+    for (int k = 0; k < numVertices; ++k) {
+      int const vertex = jacobian.vertices[k];
+      slipWeights[k] = -Dot(
+          dRel,
+          collider.VertexPosition(displacements, vertex) -
+              collider.VertexPosition(displacementsStageStart, vertex));
+    }
+    columnGrad.resize_noinit(numColumns);
+    for (int column = 0; column < numColumns; ++column) {
+      real value = dDistance * jacobian.dDistance[column] + Dot(dGrad, jacobian.dGrad[column]);
+      for (int k = 0; k < numVertices; ++k) {
+        value += slipWeights[k] * jacobian.dWeights[k * numColumns + column];
+      }
+      columnGrad[column] = value;
+    }
+    // The sample: p - p0 moves with -x0.
+    Real3 gradSample;
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      gradSample[c] = -dRel[c] + columnGrad[c];
+    }
+    inOutResponse.force[s] = -gradSample;
+    // The vertices: p - p0 moves with w_k v0_k.
+    if (!outRes.empty()) {
+      real const intWeight = intWeights[sample];
+      for (int k = 0; k < numVertices; ++k) {
+        int const offset = colliderDofsOffset + kSpaceDim3 * collider.VertexNode(jacobian.vertices[k]);
+        for (int c = 0; c < kSpaceDim3; ++c) {
+          outRes[offset + c] += intWeight *
+              (jacobian.weights[k] * dRel[c] + columnGrad[kSpaceDim3 * (1 + k) + c]);
+        }
+      }
+    }
+  }
+  return true;
+}
+
 void FreezeRimlsContacts(
     entt::registry& reg,
     Span<entt::entity const> actors,
@@ -388,6 +593,7 @@ void FreezeRimlsContacts(
     if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
       collider->capturing = false;
       collider->frozen = true;
+      ComputeRimlsStageStartJacobians(reg, e);
     }
   }
 }

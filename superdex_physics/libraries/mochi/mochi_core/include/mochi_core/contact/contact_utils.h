@@ -568,6 +568,11 @@ struct CollisionResponseResult : public NoCopy {
   // Derivative of the force with respect to the anchor offset (elasto-plastic friction only, see
   // ContactDetectionResult::anchorOffset), which is symmetric.
   DynamicArray<VSymMatrix3x3r> dforceAnchor = {};
+  // GradTarget::Previous only, computed if sized like the force: the gradient of the energy wrt the
+  // stage-start distance and SDF gradient (see BatchStageStartEnergyGrads). Not allocated from the
+  // allocator of the constructor.
+  DynamicArray<real> dEnergyDDistanceStageStart = {};
+  DynamicArray<Real3> dEnergyDGradStageStart = {};
 
   CollisionResponseResult() = default;
 
@@ -713,6 +718,17 @@ struct BatchCollisionResponse {
   BatchDouble<kBatchSize> energy;
   BatchReal3<kBatchSize> force;
   BatchDForce<kBatchSize, kGradTarget> dForce;
+};
+
+// Gradient of the contact energy of a batch of contacts wrt the stage-start distance and SDF gradient
+// that friction and damping take with explicit normals (GradTarget::Previous only). The stage-start
+// force of the response includes the distance term only along the SDF gradient, as the gradient of
+// the distance wrt the contact point; colliders whose stage-start distance and normal also depend on
+// other DoFs (deforming surfaces) need these.
+template <int kBatchSize>
+struct BatchStageStartEnergyGrads {
+  BatchReal<kBatchSize> dDistance;
+  BatchReal3<kBatchSize> dGrad;
 };
 
 // Penalty energy, force, force derivative and force norm of a batch of contacts, scaled by the
@@ -1036,11 +1052,18 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
     bool assemDForce,
     bool isSdfGradUnitary,
     bool isNormalCollidingUnitary,
-    BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential) {
+    BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential,
+    BatchStageStartEnergyGrads<kBatchSize>* outStageStart = nullptr) {
   static_assert(
       kCollResponseMaxBatchSize == 8,
       "Please update batched contact functions if the max batch size changes");
   static_assert(kBatchSize > 0 && kBatchSize <= kCollResponseMaxBatchSize, "Invalid batch size");
+  MOCHI_ASSERT_VERBOSE(
+      !outStageStart || (kGradTarget == GradTarget::Previous && assemForce),
+      "The stage-start energy gradients require GradTarget::Previous and the force.");
+  if constexpr (kGradTarget != GradTarget::Previous) {
+    outStageStart = nullptr;
+  }
   MOCHI_ASSERT_VERBOSE(
       !outDForceAnchor || (kGradTarget == GradTarget::Current && config.elastoPlasticFriction),
       "The anchor force derivative requires GradTarget::Current and elasto-plastic friction.");
@@ -1069,6 +1092,12 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
   V const pRelNScalar = Dot(pRel, normal);
   V3 const pRelN = pRelNScalar * normal;
   V3 const pRelT = pRel - pRelN;
+
+  // Gradient of the energy wrt the normal, with stage-start grads.
+  V3 dEnergyDNormal MOCHI_NO_INIT;
+  if (outStageStart) {
+    dEnergyDNormal = {};
+  }
 
   // Eigenvalues for dforce accumulation. The dforce matrix can be decomposed as:
   // dforce = eigP * P + eigN * n ⊗ n + eigDeltaT * t ⊗ t
@@ -1142,6 +1171,12 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       }
       if (outNonPotential) {
         outNonPotential->force -= tmp * slipT;
+      }
+      if (outStageStart) {
+        // slipT = P q with P = I - n n^T and q the slip before the projection: dslipT/dn δn =
+        // -(q·δn) n - (q·n) δn, and slipT ⊥ n.
+        V const slipN = config.elastoPlasticFriction ? Dot(pRel + anchorOffset, normal) : pRelNScalar;
+        dEnergyDNormal -= (tmp * slipN) * slipT;
       }
 
       // Output dforce
@@ -1235,6 +1270,9 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       if (outNonPotential) {
         outNonPotential->force -= tmp * pRelT;
       }
+      if (outStageStart) {
+        dEnergyDNormal -= (tmp * pRelNScalar) * pRelT;
+      }
 
       // Output dforce
       if (assemDForce) {
@@ -1277,6 +1315,9 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       }
       if (outNonPotential) {
         outNonPotential->force -= tmp * pRelN;
+      }
+      if (outStageStart) {
+        dEnergyDNormal += (tmp * pRelNScalar) * pRel;
       }
 
       // Output dforce: The full derivative of the damping force includes both the derivative
@@ -1348,6 +1389,18 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
     }
     if (assemDForce) {
       outDForce += Outer(dFPenalty * dEnergyFactor, sdfGrad);
+    }
+    if (outStageStart) {
+      // The force term above is -dE/dd0 times the gradient of the distance.
+      outStageStart->dDistance = -dFPenalty * StaticCast<V>(energyFactor);
+      // n = g / |g|: dE/dg = (I - n n^T) dE/dn / |g|.
+      if (isSdfGradUnitary) {
+        outStageStart->dGrad = dEnergyDNormal;
+      } else {
+        V const invNorm = 1_r / (Norm(sdfGrad) + std::numeric_limits<real>::min());
+        outStageStart->dGrad =
+            invNorm * (dEnergyDNormal - Dot(dEnergyDNormal, normal) * normal);
+      }
     }
   }
 }
@@ -1427,7 +1480,8 @@ MOCHI_FORCE_INLINE
         bool isNormalCollidingUnitary,
         BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential,
         BatchSymMatrix3x3<kBatchSize>* outDForceAnchor = nullptr,
-        real* outTrustMargin = nullptr) {
+        real* outTrustMargin = nullptr,
+        BatchStageStartEnergyGrads<kBatchSize>* outStageStart = nullptr) {
   static_assert(
       kCollResponseMaxBatchSize == 8,
       "Please update batched contact functions if the max batch size changes");
@@ -1624,10 +1678,17 @@ MOCHI_FORCE_INLINE
         assemDForce,
         isSdfGradUnitary,
         isNormalCollidingUnitary,
-        outNonPotential);
+        outNonPotential,
+        outStageStart);
   } else if constexpr (kGradTarget == GradTarget::Current) {
     if (outDForceAnchor) {
       *outDForceAnchor = {};
+    }
+  } else {
+    // Without dissipation, the energy does not depend on the stage-start state.
+    if (outStageStart) {
+      outStageStart->dDistance = {};
+      outStageStart->dGrad = {};
     }
   }
 
@@ -1675,8 +1736,15 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
     Span<double> outNonPotentialEnergy = {},
     Span<Real3> outNonPotentialForce = {},
     Span<VSymMatrix3x3r> outDForceAnchor = {},
-    real* outTrustMargin = nullptr) {
+    real* outTrustMargin = nullptr,
+    Span<real> outDEnergyDDistanceStageStart = {},
+    Span<Real3> outDEnergyDGradStageStart = {}) {
   bool const assemNonPotential = !outNonPotentialEnergy.empty();
+  bool const assemStageStart =
+      kGradTarget == GradTarget::Previous && !outDEnergyDGradStageStart.empty();
+  MOCHI_ASSERT_VERBOSE(
+      outDEnergyDDistanceStageStart.size() == outDEnergyDGradStageStart.size() &&
+      (!assemStageStart || outDEnergyDGradStageStart.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemEnergy || (outEnergy.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemForce || (outForce.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemDForce || (outDForce.size() == kBatchSize));
@@ -1690,6 +1758,7 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
   BatchCollisionResponse<kBatchSize, kGradTarget> response MOCHI_NO_INIT;
   BatchCollisionResponse<kBatchSize, kGradTarget> nonPotential MOCHI_NO_INIT;
   BatchSymMatrix3x3<kBatchSize> dForceAnchor MOCHI_NO_INIT;
+  BatchStageStartEnergyGrads<kBatchSize> stageStart MOCHI_NO_INIT;
   ComputeBatchCollisionResponse<kBatchSize, kGradTarget>(
       response,
       distance,
@@ -1710,9 +1779,14 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
       isNormalCollidingUnitary,
       assemNonPotential ? &nonPotential : nullptr,
       assemDForceAnchor ? &dForceAnchor : nullptr,
-      outTrustMargin);
+      outTrustMargin,
+      assemStageStart ? &stageStart : nullptr);
 
   // Store outputs to Spans
+  if (assemStageStart) {
+    Store<kBatchSize>(outDEnergyDDistanceStageStart.data(), stageStart.dDistance);
+    StoreTransposed<kBatchSize>(&outDEnergyDGradStageStart[0][0], stageStart.dGrad);
+  }
   if (assemNonPotential) {
     Store<kBatchSize>(outNonPotentialEnergy.data(), nonPotential.energy);
     StoreTransposed<kBatchSize>(&outNonPotentialForce[0][0], nonPotential.force);

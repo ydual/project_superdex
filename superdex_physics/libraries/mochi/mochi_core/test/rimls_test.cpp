@@ -235,6 +235,27 @@ TEST(RimlsMesh, VertexNormalsFollowOrientation) {
   }
 }
 
+// Moving one vertex with SetPosition updates the normals as UpdatePositions does.
+TEST(RimlsMesh, SetPositionMatchesUpdatePositions) {
+  DynamicArray<Real3> positions;
+  DynamicArray<Int3> tris;
+  MakeGridMesh(6, 0.2_r, positions, tris);
+  int const numVertices = static_cast<int>(positions.size());
+  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
+  mesh.UpdatePositions(MakeConstSpan(positions));
+  for (int const vertex : {0, 10, 24}) {
+    positions[vertex] += Real3{0.03_r, -0.02_r, 0.05_r};
+    mesh.SetPosition(vertex, positions[vertex]);
+  }
+  RimlsMesh expected(numVertices, MakeConstSpan(tris));
+  expected.UpdatePositions(MakeConstSpan(positions));
+  for (int i = 0; i < numVertices; ++i) {
+    EXPECT_EQ(mesh.Positions()[i], expected.Positions()[i]) << "vertex " << i;
+    // Up to rounding: the compiler may contract the two loops differently.
+    EXPECT_LT(Norm(mesh.Normals()[i] - expected.Normals()[i]), 1e-5_r) << "vertex " << i;
+  }
+}
+
 TEST(RimlsMesh, VertexGradientsMatchFiniteDifferences) {
   DynamicArray<Real3> positions;
   DynamicArray<Int3> tris;

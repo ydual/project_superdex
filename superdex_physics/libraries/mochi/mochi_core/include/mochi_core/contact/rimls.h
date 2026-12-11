@@ -115,6 +115,11 @@ class RimlsMesh {
   /// @brief Sets the vertex positions and recomputes the vertex normals.
   void UpdatePositions(Span<Real3 const> positions);
 
+  /// @brief Sets the position of one vertex and recomputes the normals it changes: those of the
+  /// vertices of its incident triangles. Equivalent to @ref UpdatePositions with only that vertex
+  /// moved.
+  void SetPosition(int vertex, Real3 const& position);
+
   [[nodiscard]] int NumVertices() const {
     return static_cast<int>(_positions.size());
   }
@@ -211,6 +216,9 @@ class RimlsMesh {
       DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const;
 
  private:
+  // Recomputes the normal of a vertex from the positions.
+  void UpdateNormal(int vertex);
+
   // Evaluates the distance and gradients; optionally returns the vertices in the support and their
   // normalized robust weights, 1-to-1.
   bool EvaluateImpl(

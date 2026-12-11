@@ -206,19 +206,14 @@ TEST_F(SoftGradient, SlideOnGround) {
   ExpectMatch(Run(block, InitialVelocityRollout(block, SlideField(block)), {0.2_r, 0.5_r}));
 }
 
-// A block resting on a stiffer soft slab with an IMLS collider, lying on a static plane: the points
-// of the block collide with the smooth surface of the slab. The block is launched along x and stops
-// on the slab, which friction with the plane holds. Finite differences of several steps agree with
-// the gradient.
-//
-// The gradient neglects how the friction plane and the material points of the contacts move with
-// the stage-start state of the slab where it bends, as it does under the block: with a slab as soft
-// as the block (Young's modulus 1e5 Pa), it is 4% off at theta = 0.5 and 11% off at 0.8, and with
-// this slab, 0.4% and 2%.
+// A block resting on a soft slab with an IMLS collider, lying on a static plane: the points of the
+// block collide with the smooth surface of the slab. The block is launched along x and stops on the
+// slab, which friction with the plane holds. The slab is as soft as the block, so it bends under it,
+// and the friction plane, the stage-start distances and the material points of the contacts move
+// with its stage-start state. Finite differences of several steps agree with the gradient.
 TEST_F(SoftGradient, SlideOnImlsSlab) {
   test::CreateGroundPlane(_mochiContext, _scene);
-  CreateBlock(
-      Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r}, true, 1e6_r);
+  CreateBlock(Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r}, true);
   Actor* block =
       CreateBlock(Int3{4, 4, 4}, Real3{0.1_r, 0.1_r, 0.1_r}, Real3{-0.08_r, 0.103_r, -0.04_r});
   MakeDifferentiable();
@@ -232,7 +227,7 @@ TEST_F(SoftGradient, SlideOnImlsSlab) {
   MOCHI_DEFER(_scene->ReleaseState(start));
   for (real const fdStep : {1e-3_r, 1e-4_r, 1e-5_r}) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
-    ExpectMatch(Run(block, rollout, {0.1_r, 0.3_r}, fdStep), 2e-3_r);
+    ExpectMatch(Run(block, rollout, {0.5_r, 0.8_r}, fdStep), 1e-3_r);
   }
 }
 

@@ -20,6 +20,7 @@
 #include "mochi_ecs.h"
 
 #include <mochi_core/contact/contact_types.h>
+#include <mochi_core/contact/contact_utils.h>
 #include <mochi_core/contact/rimls.h>
 #include <mochi_core/geometry/spatial_hash_table.h>
 #include <mochi_core/utils/dynamic_array.h>
@@ -57,13 +58,37 @@ namespace mochi {
  * @note mesh and hashTable are scratch state, overwritten with the vertices of the state being
  * evaluated (see UpdateRimlsCollider), like CSpatialHashTable. meshStageStart and
  * hashTableStageStart likewise hold the stage-start vertices.
- * @note Limitations: no self-contact (a self pair yields no contacts), a sample deeper than the
- * support radius below a one-sided surface finds no vertices and so no contact, and with
- * ExperimentalEvalParams::explicitNormals the stage-start distance is not evaluated, which cancels
- * friction and damping for these contacts. A sample with no vertex in its support at its stage-start
- * position, which moved farther than the support radius in a step, has no material point and so no
- * contact.
+ * @note Limitations: no self-contact (a self pair yields no contacts), and a sample deeper than the
+ * support radius below a one-sided surface finds no vertices and so no contact. A sample with no
+ * vertex in its support at its stage-start position, which moved farther than the support radius in
+ * a step, has no material point and so no contact.
  */
+/**
+ * @brief Derivatives of the stage-start data of a RIMLS contact wrt the stage-start positions of its
+ * sample and of the vertices they depend on, in the collider's frame: the distance and its gradient
+ * at the sample, and the weights of its material point (see CRimlsCollider::MaterialPoint). They
+ * depend on the stage-start state only. Back-propagation needs them for the gradient of the contact
+ * energy wrt the stage-start state of a surface that deforms (see FreezeRimlsContacts).
+ *
+ * The variables are the sample position, then the position of each vertex: variable i has
+ * columns 3 i to 3 i + 2, one per coordinate.
+ */
+struct RimlsStageStartJacobian {
+  // The vertices, sorted.
+  DynamicArray<int> vertices;
+  // Weight of each vertex in the material point, zero for those not in it.
+  DynamicArray<real> weights;
+  // Derivatives of the distance and of its gradient, per column.
+  DynamicArray<real> dDistance;
+  DynamicArray<Real3> dGrad;
+  // Derivatives of the weights: of the weight of vertex k in row k, one value per column.
+  DynamicArray<real> dWeights;
+
+  [[nodiscard]] int NumColumns() const {
+    return kSpaceDim3 * (1 + isize(vertices));
+  }
+};
+
 struct CRimlsCollider : NoCopy {
   rimls::RimlsParams params;
   rimls::RimlsMesh mesh;
@@ -86,6 +111,17 @@ struct CRimlsCollider : NoCopy {
   struct FrozenContacts {
     entt::entity colliding = entt::null;
     DynamicArray<int> inContact;
+    // For each sample in contact, the index of its entry in stageStartJacobians, -1 for others.
+    DynamicArray<int> stageStartJacobianIndices;
+    DynamicArray<RimlsStageStartJacobian> stageStartJacobians;
+
+    /// @brief Stage-start derivatives of a sample in contact, or nullptr.
+    [[nodiscard]] RimlsStageStartJacobian const* FindStageStartJacobian(int sample) const {
+      if (sample >= isize(stageStartJacobianIndices) || stageStartJacobianIndices[sample] < 0) {
+        return nullptr;
+      }
+      return &stageStartJacobians[stageStartJacobianIndices[sample]];
+    }
   };
   // While frozen, the queries of the surface keep the contacts of the reference state, and only
   // re-evaluate them: samples that were in contact stay in contact, and others stay out of contact,
@@ -247,12 +283,39 @@ GetRimlsSampleFrame(entt::registry const& reg, entt::entity colliding, entt::ent
 /**
  * @brief Freezes the contacts of the given actors with RIMLS surfaces (see CRimlsCollider::frozen)
  * to those that detect() finds, a collision detection at TimeStep::Current. The RIMLS colliders
- * must be among the actors, with every actor that collides with them.
+ * must be among the actors, with every actor that collides with them. The frozen contacts also get
+ * their stage-start derivatives (see RimlsStageStartJacobian).
  */
 void FreezeRimlsContacts(
     entt::registry& reg,
     Span<entt::entity const> actors,
     std::function<void()> const& detect);
+
+/**
+ * @brief Gradient of the energy of contacts with a RIMLS surface wrt the stage-start state, with the
+ * terms that the stage-start derivatives of FreezeRimlsContacts give: those of the distance, the
+ * friction normal and the material points, which move with the stage-start state of the surface.
+ *
+ * Takes the response of the contacts in pointRange of a query with GradTarget::Previous, with the
+ * stage-start energy gradients (see BatchStageStartEnergyGrads). Replaces each force with minus the
+ * gradient wrt the stage-start position of the sample, which the colliding Jacobians map to the
+ * DoFs of the colliding actor, and adds the gradient wrt the stage-start positions of the vertices,
+ * weighted by the integration weights of the samples, to the DoFs of the collider in outRes, from
+ * colliderDofsOffset. The displacements are those of the collider, current and at the stage start.
+ *
+ * @return False, changing nothing, if a contact has no stage-start derivatives.
+ */
+bool AssembleRimlsStageStartGradient(
+    CRimlsCollider const& collider,
+    CRimlsCollider::FrozenContacts const& frozen,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<real const> intWeights,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    int colliderDofsOffset,
+    CollisionResponseResult& inOutResponse,
+    ColumnVectorView<real> outRes);
 
 /**
  * @brief Re-expresses the positions of the contacts of an actor with RIMLS surfaces relative to the

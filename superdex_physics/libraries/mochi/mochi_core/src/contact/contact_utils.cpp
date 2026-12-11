@@ -64,6 +64,10 @@ static void ApplyColliderWeightsToCollisionResponse(
     if (assemDForceAnchor) {
       outResponse.dforceAnchor[s] *= colliderWeight;
     }
+    if (assemForce && isize(outResponse.dEnergyDGradStageStart) > s) {
+      outResponse.dEnergyDDistanceStageStart[s] *= colliderWeight;
+      outResponse.dEnergyDGradStageStart[s] *= colliderWeight;
+    }
   }
 }
 
@@ -115,6 +119,11 @@ void mochi::ComputeCollisionResponseRange(
           contactQuery.anchorOffset.size() == contactQuery.sampleIndices.size(),
       "Elasto-plastic friction requires anchor offsets");
 
+  // The stage-start energy gradients, if requested.
+  bool const assemStageStart = kGradTarget == GradTarget::Previous && assemForce &&
+      isize(outResponse.dEnergyDGradStageStart) == isize(contactQuery.sampleIndices) &&
+      isize(outResponse.dEnergyDDistanceStageStart) == isize(contactQuery.sampleIndices);
+
   // Compute the contact response of all contact samples, in batches to improve performance.
   for (int s = pointRange.Min(); s <= pointRange.Max(); s += kCollResponseBatchSize) {
     int const numPoints = Min(pointRange.Max() - s + 1, kCollResponseBatchSize);
@@ -151,7 +160,11 @@ void mochi::ComputeCollisionResponseRange(
           outNonPotential ? MakeSpan(outNonPotential->force).subspan(s, N) : Span<Real3>{},        \
           assemDForceAnchor ? MakeSpan(outResponse.dforceAnchor).subspan(s, N)                     \
                             : Span<VSymMatrix3x3r>{},                                              \
-          outTrustMargin);                                                                         \
+          outTrustMargin,                                                                          \
+          assemStageStart ? MakeSpan(outResponse.dEnergyDDistanceStageStart).subspan(s, N)         \
+                          : Span<real>{},                                                          \
+          assemStageStart ? MakeSpan(outResponse.dEnergyDGradStageStart).subspan(s, N)             \
+                          : Span<Real3>{});                                                        \
     }                                                                                              \
     break;
 

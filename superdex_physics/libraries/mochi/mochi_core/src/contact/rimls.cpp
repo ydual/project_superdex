@@ -246,18 +246,32 @@ static D3 TriangleCross(Span<Real3 const> positions, Int3 const& tri) {
   return Cross(ToD(positions[tri[1]]) - p0, ToD(positions[tri[2]]) - p0);
 }
 
+void RimlsMesh::UpdateNormal(int vertex) {
+  Span<Real3 const> const pos = MakeConstSpan(_positions);
+  D3 u = {};
+  for (int j = _incidentOffsets[vertex]; j < _incidentOffsets[vertex + 1]; ++j) {
+    u += TriangleCross(pos, _triangles[_incidentTriangles[j]]);
+  }
+  double const len = Norm(u);
+  _normalLengths[vertex] = real(len);
+  _normals[vertex] = len > 0.0 ? ToR(u / len) : Real3{};
+}
+
 void RimlsMesh::UpdatePositions(Span<Real3 const> positions) {
   MOCHI_ASSERT(positions.size() == _positions.size(), "Wrong number of vertex positions.");
   std::copy(positions.begin(), positions.end(), _positions.begin());
-  Span<Real3 const> const pos = MakeConstSpan(_positions);
   for (int i = 0; i < NumVertices(); ++i) {
-    D3 u = {};
-    for (int j = _incidentOffsets[i]; j < _incidentOffsets[i + 1]; ++j) {
-      u += TriangleCross(pos, _triangles[_incidentTriangles[j]]);
+    UpdateNormal(i);
+  }
+}
+
+void RimlsMesh::SetPosition(int vertex, Real3 const& position) {
+  MOCHI_ASSERT(vertex >= 0 && vertex < NumVertices(), "Vertex index out of range.");
+  _positions[vertex] = position;
+  for (int j = _incidentOffsets[vertex]; j < _incidentOffsets[vertex + 1]; ++j) {
+    for (int const v : _triangles[_incidentTriangles[j]]) {
+      UpdateNormal(v);
     }
-    double const len = Norm(u);
-    _normalLengths[i] = real(len);
-    _normals[i] = len > 0.0 ? ToR(u / len) : Real3{};
   }
 }
 
