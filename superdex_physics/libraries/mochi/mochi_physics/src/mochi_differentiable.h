@@ -302,6 +302,42 @@ void AccumulateFrictionAnchorAdjoints(entt::registry& reg);
 // BackPropagationSolve, before restoring the old state.
 void PropagateFrictionAnchorAdjoints(entt::registry& reg);
 
+/**************************************************************************
+  Differentiable shell actors
+*/
+
+// Checks that a shell actor supports back-propagation.
+void ValidateShellDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
+
+// Emplaces the differentiability components of a shell actor. Its derived state is the previous
+// step's delta of its displacement DoFs, Δx = dt·v.
+void InitDifferentiableShellActor(entt::registry& reg, entt::entity e);
+
+// Whether a shell recenters its local frame after each step. Recentering moves the local frame by
+// the displacement of a pivot node, which back-propagation does not account for.
+bool ShellUsesRecentering(entt::registry const& reg, entt::entity e);
+
+// Whether the step of a shell read or produced elasto-plastic friction anchors, which
+// back-propagation does not support for shells yet.
+bool ShellUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
+
+// [Differentiability] System to project a shell's derived-state gradient to its state gradient.
+// The derived state Δx_k = q_k - q_{k-1} has ∂Δx_k/∂q_k = I.
+MOCHI_FORCE_INLINE void ProjectShellDerivedStateGradient(
+    ecs::Included<TagShellActor>,
+    CDiffContainerDerivedState const& derivedStateGrad,
+    CDiffContainerState& outStateGrad) {
+  AsView(outStateGrad) = derivedStateGrad;
+}
+
+// [Differentiability] System to shift a shell's derived-state gradient to the previous state:
+// ∂Δx_k/∂q_{k-1} = -I.
+MOCHI_FORCE_INLINE void ShiftShellDerivedStateGradient(
+    ecs::Included<TagShellActor>,
+    CDiffContainerDerivedState& outDerivedStateGrad) {
+  outDerivedStateGrad *= -1_r;
+}
+
 namespace differentiable {
 void InitializeOnce(entt::registry& reg);
 }

@@ -21,6 +21,7 @@
 #include "mochi_constraint.h"
 #include "mochi_contact_anchors.h"
 #include "mochi_joint_friction.h"
+#include "mochi_materials.h"
 #include "mochi_rigid.h"
 #include "mochi_simulation.h"
 #include "mochi_solve.h"
@@ -843,6 +844,48 @@ void mochi::PrepareContactForceAdjoints(
       prepareAdjoints(*jac.query);
     }
   }
+}
+
+void mochi::ValidateShellDifferentiabilitySupport(
+    entt::registry const& reg,
+    entt::entity e,
+    Error& error) {
+  MOCHI_ERROR_IF_NOT(reg.all_of<TagShellActor>(e), error, "Not a shell actor.");
+  MOCHI_ERROR_RETURN(error);
+  MOCHI_ERROR_IF(
+      reg.get<CShellMaterialParams const>(e).stiffnessDampingCoefficient > 0_r,
+      error,
+      "Differentiable shells do not support stiffness damping.");
+  MOCHI_ERROR_IF(
+      reg.all_of<TagUseDeformableContactSkin>(e),
+      error,
+      "Differentiable shells do not support contact skins.");
+  MOCHI_ERROR_IF(
+      ShellUsesRecentering(reg, e),
+      error,
+      "Differentiable shells do not support recentering. Set RecenteringParams::useRecentering = "
+      "false on the shell.");
+}
+
+void mochi::InitDifferentiableShellActor(entt::registry& reg, entt::entity e) {
+  int const numDofs = reg.get<CActorDofInfo const>(e).dofsSize;
+  ecs::InvokeOnEntity<ecs::policy::AllowFullRegistryAccess>(
+      &EmplaceDifferentiabilityComponents, reg, e, numDofs);
+  // Contact-force adjoints only: back-propagation through the friction anchors of shells is not
+  // supported (see ShellUsesFrictionAnchors).
+  reg.emplace<CDiffContactGrad<GradTarget::Current>>(e, numDofs);
+  reg.emplace<CDiffContactGrad<GradTarget::Previous>>(e, numDofs);
+}
+
+bool mochi::ShellUsesRecentering(entt::registry const& reg, entt::entity e) {
+  auto const* params = reg.try_get<CRecenteringParams const>(e);
+  return params && params->useRecentering;
+}
+
+bool mochi::ShellUsesFrictionAnchors(entt::registry const& reg, entt::entity e) {
+  auto const* active = reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e);
+  auto const* pending = reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e);
+  return (active && !active->anchors.empty()) || (pending && !pending->anchors.empty());
 }
 
 namespace mochi::differentiable {

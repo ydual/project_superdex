@@ -1554,14 +1554,15 @@ void SceneImpl::BackPropagate(Error& error) {
   FindState(stateOld, error);
   MOCHI_ERROR_RETURN(error);
 
-  // Differentiable actors. Currently only rigid and articulated actors are supported.
+  // Differentiable actors. Currently only rigid, articulated and shell actors are supported.
   MOCHI_FILO_STACK_ALLOCATOR(allocator, 100 * sizeof(entt::entity)); // Stack mem for 100 actors
   DynamicArray<entt::entity> actors(&allocator);
   actors.reserve(GetNumActors()); // Conservative
   bool allActorsValid = true;
   ForEachActor([&](Actor* actor) {
     allActorsValid &=
-        (actor->GetType() == ActorType::Rigid || actor->GetType() == ActorType::Articulated);
+        (actor->GetType() == ActorType::Rigid || actor->GetType() == ActorType::Articulated ||
+         actor->GetType() == ActorType::Shell);
     if (!allActorsValid) {
       return;
     }
@@ -1569,8 +1570,22 @@ void SceneImpl::BackPropagate(Error& error) {
       actors.push_back(GetEntity(_registry, actor->GetHandle(), ErrorAssert{}));
     }
   });
-  MOCHI_ERROR_IF(!allActorsValid, error, "All actors must be rigid or articulated");
+  MOCHI_ERROR_IF(!allActorsValid, error, "All actors must be rigid, articulated or shells");
   MOCHI_ERROR_RETURN(error);
+  for (entt::entity const e : actors) {
+    MOCHI_ERROR_IF(
+        _registry.all_of<TagShellActor>(e) && ShellUsesFrictionAnchors(_registry, e),
+        error,
+        "Back-propagation through the elasto-plastic friction of shells is not supported yet. Set "
+        "ContactParams::preferElastoPlasticFriction = false on the shell.");
+    MOCHI_ERROR_RETURN(error);
+    MOCHI_ERROR_IF(
+        _registry.all_of<TagShellActor>(e) && ShellUsesRecentering(_registry, e),
+        error,
+        "Back-propagation through the recentering of shells is not supported. Set "
+        "RecenteringParams::useRecentering = false on the shell.");
+    MOCHI_ERROR_RETURN(error);
+  }
 
   // Enforce scheduler binding to this thread, for parallel work.
   ScopedSchedulerBinding schedulerBinding(this);
@@ -1592,6 +1607,7 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectShellDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Current>, _registry, e);
 
@@ -1630,6 +1646,7 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ShiftDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ShiftDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ShiftShellDerivedStateGradient, _registry, e);
 
     _registry.get<CDiffStateGrad>(e).value = _registry.get<CDiffContainerState const>(e);
   });
@@ -1654,6 +1671,7 @@ void SceneImpl::BackPropagate(Error& error) {
   ParallelForEach("UpdateAdjointsStep3", actors, 1, [&](entt::entity e) {
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectShellDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Previous>, _registry, e);
 
@@ -3554,6 +3572,8 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
       return;
     } else if (actor->GetType() == ActorType::Articulated) {
       articulated::compound::ValidateDifferentiabilitySupport(reg, e, error);
+    } else if (actor->GetType() == ActorType::Shell) {
+      ValidateShellDifferentiabilitySupport(reg, e, error);
     } else {
       MOCHI_ERROR_SET(error, "Actor type is not differentiable.");
     }
@@ -3578,6 +3598,8 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
     } else if (actor->GetType() == ActorType::Rigid) {
       // Handle rigid actor
       InitDifferentiableRigidActor(reg, e, reg.all_of<TagArticulatedLinkActor>(e));
+    } else if (actor->GetType() == ActorType::Shell) {
+      InitDifferentiableShellActor(reg, e);
     } else {
       // Handle articulated actor
       MOCHI_ASSERT(actor->GetType() == ActorType::Articulated);

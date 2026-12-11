@@ -281,8 +281,14 @@ static void ComputeAsyncContactResponseImpl(
     bool evalHess,
     bool reportsNonPotential,
     real* outTrustMargin,
-    Span<bool const> allowedContactElementMask) {
+    Span<bool const> allowedContactElementMask,
+    GradTarget gradTarget) {
   MOCHI_PROFILE_SCOPE();
+  MOCHI_ASSERT_VERBOSE(
+      gradTarget == GradTarget::Current ||
+          (gradTarget == GradTarget::Previous && !evalEner && !evalHess && !reportsNonPotential &&
+           !outTrustMargin),
+      "With GradTarget::Previous, the contact response is a gradient only.");
 
   static int constexpr kSpaceDim = FemDiscretization<ElementT>::kSpaceDim;
   static_assert(kSpaceDim == 3, "Invalid spatial dimensions");
@@ -337,18 +343,35 @@ static void ComputeAsyncContactResponseImpl(
         "Collider transform must be shared by all sample points for async contact.");
     auto const colliderFromLocal = Dot3x3(colliderFromWorld[0], worldFromLocalRotation);
 
-    ComputeCollisionResponse<GradTarget::Current>(
-        contactQuery,
-        contactParams,
-        MakeContactEvalConfigForCollider(config, reg, collisions[c].colliderEntity, contactParams),
-        dtStage,
-        evalEner,
-        evalGrad,
-        evalHess,
-        /*assemDForceAnchor*/ false,
-        collisionResponse,
-        colliderReportsNonPotential ? &nonPotential : nullptr,
-        outTrustMargin);
+    // With GradTarget::Previous, the force is the gradient of the contact energy wrt the stage-start
+    // contact point, which the same interpolation maps to the stage-start displacements.
+    ContactEvalConfig const colliderConfig =
+        MakeContactEvalConfigForCollider(config, reg, collisions[c].colliderEntity, contactParams);
+    if (gradTarget == GradTarget::Previous) {
+      ComputeCollisionResponse<GradTarget::Previous>(
+          contactQuery,
+          contactParams,
+          colliderConfig,
+          dtStage,
+          /*assemEnergy*/ false,
+          evalGrad,
+          /*assemDForce*/ false,
+          /*assemDForceAnchor*/ false,
+          collisionResponse);
+    } else {
+      ComputeCollisionResponse<GradTarget::Current>(
+          contactQuery,
+          contactParams,
+          colliderConfig,
+          dtStage,
+          evalEner,
+          evalGrad,
+          evalHess,
+          /*assemDForceAnchor*/ false,
+          collisionResponse,
+          colliderReportsNonPotential ? &nonPotential : nullptr,
+          outTrustMargin);
+    }
 
     // Assemble
     for (size_t i = 0; i < numActiveSamples; ++i) {
@@ -380,7 +403,7 @@ static void ComputeAsyncContactResponseImpl(
     }
 
     // Optionally store data for queries
-    if (evalGrad && queryActiveContacts) {
+    if (evalGrad && queryActiveContacts && gradTarget == GradTarget::Current) {
       contactQuery.forcePerUnitArea = collisionResponse.force;
     }
   }
@@ -403,6 +426,12 @@ void deformable::ComputeAsyncContactResponse(
     CDeformablePointAsyncCollisionsResponse& outResponse,
     real& outTrustMargin,
     Span<bool const> allowedContactElementMask) {
+  // Contact depends on the current state and, through friction, on the stage-start state
+  // (GradTarget::Previous). It depends on no previous step delta and no input.
+  if (params.gradTarget != GradTarget::Current && params.gradTarget != GradTarget::Previous) {
+    outResponse.Clear();
+    return;
+  }
   femBoundaryDisc.Visit([&](auto const& femBoundaryDiscImpl) {
     ContactEvalConfig const config = MakeContactEvalConfigForColliding(
         simParams, reg, e, params.psdDRes, params.fittedSaturationHessian.contactFriction);
@@ -423,7 +452,8 @@ void deformable::ComputeAsyncContactResponse(
         params.assemDRes,
         ReportsContactNonPotentialTerms(params, simParams),
         ReportsContactTrustMargin(params) ? &outTrustMargin : nullptr,
-        allowedContactElementMask);
+        allowedContactElementMask,
+        params.gradTarget);
   });
 }
 

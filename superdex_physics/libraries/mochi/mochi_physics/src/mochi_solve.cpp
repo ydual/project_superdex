@@ -748,8 +748,13 @@ void mochi::solver::AssembleIslandPipeline(
   TaskSemaphore startOtherAssemblySemaphore;
   bool hasSolutionChanged = problem.HasSolutionChangedSinceLastAssembly();
   if (hasSolutionChanged) {
+    // Collision detection, which marks the async contact of each actor up to date, runs only for
+    // the targets that contact depends on (see UpdateDerivedStateBeforeAssembly). Back-propagation
+    // also assembles other targets, for which the contact assembly then has nothing to wait for.
+    bool const detectsContact =
+        IsAssemblyNeeded(StateDependency::FirstOrder, false /*inputDependency*/, params.gradTarget);
     for (auto e : descendants.actors) {
-      if (reg.all_of<TagUseContact>(e)) {
+      if (detectsContact && reg.all_of<TagUseContact>(e)) {
         if (auto* comp = reg.try_get<CActorAsyncContactSemaphore>(e)) {
           MOCHI_ASSERT(
               comp->asyncContactUpToDate->IsDone(),

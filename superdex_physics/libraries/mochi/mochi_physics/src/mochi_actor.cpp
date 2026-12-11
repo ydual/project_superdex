@@ -3337,10 +3337,10 @@ void diffsim::SetExternalForcesOnDofsBackward(
   auto const actorType = actor->GetType();
   // Links have CDiffForceGrad, but it is set only in islands whose step read friction anchors.
   MOCHI_ERROR_IF_NOT(
-      actorType == ActorType::Articulated ||
+      actorType == ActorType::Articulated || actorType == ActorType::Shell ||
           (actorType == ActorType::Rigid && !actor->IsNestedLinkActor()),
       error,
-      "Only articulated and standalone rigid actors are supported.");
+      "Only articulated, shell and standalone rigid actors are supported.");
   MOCHI_ERROR_IF(dofIndices.size() != outGradForceValues.size(), error, "Sizes do not match.");
   MOCHI_ERROR_RETURN(error);
   MOCHI_ERROR_IF_NOT(IsUnique(dofIndices), error, "External force DoF indices must be unique.");
@@ -3353,11 +3353,80 @@ void diffsim::SetExternalForcesOnDofsBackward(
   int const numDofs = actor->GetNumDofs();
   auto const& forceGrad = reg.get<CDiffForceGrad const>(e);
 
+  // A shell applies its world-frame forces in its local frame, where its DoFs are: the gradient wrt
+  // the world force on a node is the local gradient rotated to world.
+  if (actorType == ActorType::Shell) {
+    auto const rotation = reg.get<CRootTransform const>(e).worldFromLocal.GetRotation();
+    for (int i = 0; i < isize(dofIndices); ++i) {
+      int const dof = dofIndices[i];
+      MOCHI_ERROR_IF(dof >= numDofs || dof < 0, error, "DOF index out of range.");
+      MOCHI_ERROR_RETURN(error);
+      int const node = dof / kSpaceDim3;
+      Vec4r const gradLocal{
+          forceGrad[kSpaceDim3 * node],
+          forceGrad[kSpaceDim3 * node + 1],
+          forceGrad[kSpaceDim3 * node + 2],
+          0_r};
+      outGradForceValues[i] = (rotation * gradLocal)[dof % kSpaceDim3];
+    }
+    return;
+  }
+
   for (int i = 0; i < isize(dofIndices); ++i) {
     MOCHI_ERROR_IF(dofIndices[i] >= numDofs || dofIndices[i] < 0, error, "DOF index out of range.");
     MOCHI_ERROR_RETURN(error);
     outGradForceValues[i] = forceGrad[dofIndices[i]];
   }
+}
+
+// Node positions are the reference positions plus the displacement DoFs of the shell: the gradient
+// wrt them is that wrt the DoFs.
+void diffsim::GetNodePositionsLocalBackward(
+    Actor* actor,
+    Span<real const> gradOutput,
+    Error& error) {
+  MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED();
+  MOCHI_ERROR_IF_NOT(
+      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+  MOCHI_ERROR_IF_NOT(
+      isize(gradOutput) == actor->GetNumDofs(), error, "gradOutput size must equal GetNumDofs().");
+  MOCHI_ERROR_IF_NOT(IsFinite(gradOutput), error, "gradOutput must be finite.");
+  MOCHI_ERROR_RETURN(error);
+  reg.get<CDiffStateGrad>(e).value += AsConstView(gradOutput);
+}
+
+// SetNodePositionsLocal sets the displacement DoFs, and keeps the velocities.
+void diffsim::SetNodePositionsLocalBackward(
+    Actor const* actor,
+    Span<real> outGradPositions,
+    Error& error) {
+  MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED(const);
+  MOCHI_ERROR_IF_NOT(
+      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+  MOCHI_ERROR_IF_NOT(
+      isize(outGradPositions) == actor->GetNumDofs(),
+      error,
+      "outGradPositions size must equal GetNumDofs().");
+  MOCHI_ERROR_RETURN(error);
+  AsView(outGradPositions) = reg.get<CDiffStateGrad const>(e).value;
+}
+
+// The velocities v determine the derived step Δx = v · dt, so dL/dv = dt · dL/dΔx.
+void diffsim::SetNodeVelocitiesLocalBackward(
+    Actor const* actor,
+    Span<real> outGradVelocities,
+    Error& error) {
+  MOCHI_ERROR_RETURN_IF_BACKWARD_NOT_SUPPORTED(const);
+  MOCHI_ERROR_IF_NOT(
+      actor->GetType() == ActorType::Shell, error, "Only shell actors are supported.");
+  MOCHI_ERROR_IF_NOT(
+      isize(outGradVelocities) == actor->GetNumDofs(),
+      error,
+      "outGradVelocities size must equal GetNumDofs().");
+  MOCHI_ERROR_RETURN(error);
+  auto const dt = static_cast<real>(reg.ctx<CSceneTime const>().DeltaTime());
+  AsView(outGradVelocities) = reg.get<CDiffDerivedStepGrad const>(e).value;
+  AsView(outGradVelocities) *= dt;
 }
 
 void diffsim::SetArticulatedJointVelocitiesBackward(
