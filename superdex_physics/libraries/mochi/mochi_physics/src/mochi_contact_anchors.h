@@ -62,6 +62,11 @@ struct FrictionAnchor {
   uint32_t collider = 0; // entt::to_integral, which reflection can serialize
   Real3 point = {}; // In the collider's local space
   int feature = kSentinelIndex; // Collider feature the point is relative to, if any
+#if MOCHI_USE_DOUBLE_PRECISION
+  // Fills the tail padding left by the 8-byte alignment of Real3, so that bulk copies and byte
+  // comparisons of anchors see no uninitialized bytes.
+  int unused = 0;
+#endif
 
   MOCHI_STRUCT_BEGIN(mochi::FrictionAnchor);
   MOCHI_FIELD(sample);
@@ -72,7 +77,8 @@ struct FrictionAnchor {
 };
 static_assert(
     std::is_trivially_copyable_v<FrictionAnchor> &&
-        sizeof(FrictionAnchor) == 2 * sizeof(int) + sizeof(uint32_t) + sizeof(Real3),
+        sizeof(FrictionAnchor) ==
+            (2 + MOCHI_USE_DOUBLE_PRECISION) * sizeof(int) + sizeof(uint32_t) + sizeof(Real3),
     "Anchors are copied in bulk, without padding.");
 
 enum class AnchorSet { Active, Pending };
