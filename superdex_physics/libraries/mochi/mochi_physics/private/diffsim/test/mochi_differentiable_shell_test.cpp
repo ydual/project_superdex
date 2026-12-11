@@ -26,6 +26,7 @@
 #include <mochi_physics/diffsim/mochi_diffsim.h>
 #include <mochi_physics/mochi_physics_experimental.h>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <utility>
@@ -358,21 +359,53 @@ std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet() {
   // See PushOnGround.
   auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
   params.verbosity = VerbosityLevel::Silent;
+  // The friction of a sheet at rest changes over displacements of about 1e-6 m, which the default
+  // epsilon of the finite-difference Hessian-vector products (1e-7 m) resolves only to about 1%.
+  params.epsFiniteDiff = 2.5e-8_r;
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
   return {top, PushRollout(top, dofs, forces)};
 }
 
 TEST_F(ShellGradient, PushOnImlsSheet) {
   auto const [top, rollout] = SetUpPushOnImlsSheet();
-  ExpectMatch(Run(top, rollout, {0.3_r, 1.5_r}), 1e-3_r);
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  ExpectMatch(Run(top, rollout, {0.3_r}), 1e-3_r);
+  // See PushOnImlsSheetIsSmooth.
+  _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+  ExpectMatch(Run(top, rollout, {1.5_r}), 1e-2_r);
 }
 
-// While the small sheet sticks, the loss is smooth in theta over long rollouts: the contacts are
-// attached to blends of vertices that move smoothly, so finite differences of any step agree with
-// the gradient. With contacts attached to their nearest vertex, which switches between nearby
-// vertices, they disagreed by orders of magnitude after 20 steps. A sliding sheet changes its
-// contacts as it moves, which makes the loss non-smooth after about 30 steps.
-TEST_F(ShellGradient, StickingOnImlsSheetIsSmooth) {
+// The explicit normals of differentiable scenes take the friction and damping of a contact from
+// its distance at the stage start: the small sheet, pushed to slide for the first steps, must stop
+// when the push ends.
+TEST_F(ShellGradient, FrictionStopsSheetOnImlsSheet) {
+  auto [top, rollout] = SetUpPushOnImlsSheet();
+  auto meanVelocityX = [&] {
+    auto const velocities = top->GetNodeVelocitiesLocal(test::ExpectOK{});
+    real sum = 0_r;
+    for (int i = 0; i < isize(velocities); i += 3) {
+      sum += velocities[i];
+    }
+    return sum / static_cast<real>(isize(velocities) / 3);
+  };
+  real maxVelocity = 0_r;
+  for (int i = 0; i < 30; ++i) {
+    rollout.apply(1.5_r, i);
+    _scene->Step(kDt);
+    maxVelocity = std::max(maxVelocity, meanVelocityX());
+  }
+  // It slides at about 0.25 m/s at the end of the push, and stops within 6 steps.
+  EXPECT_GT(maxVelocity, 0.2_r);
+  EXPECT_LT(std::abs(meanVelocityX()), 1e-6_r);
+}
+
+// The loss is smooth in theta over long rollouts, whether the small sheet sticks or slides then
+// stops: the contacts are attached to blends of vertices that move smoothly, so finite differences
+// of several steps agree with the gradient. With contacts attached to their nearest vertex, which
+// switches between nearby vertices, they disagreed by orders of magnitude after 20 steps. The
+// finite differences of the sliding case scatter by a few 1e-3, like those of PushOnGround.
+TEST_F(ShellGradient, PushOnImlsSheetIsSmooth) {
   auto [top, rollout] = SetUpPushOnImlsSheet();
   rollout.numSteps = 30;
   StateHandle const start = _scene->CaptureState(test::ExpectOK{});
@@ -380,6 +413,8 @@ TEST_F(ShellGradient, StickingOnImlsSheetIsSmooth) {
   for (real const fdStep : {1e-3_r, 1e-4_r, 1e-5_r}) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
     ExpectMatch(Run(top, rollout, {0.3_r}, fdStep), 1e-3_r);
+    _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+    ExpectMatch(Run(top, rollout, {1.5_r}, fdStep), 1e-2_r);
   }
 }
 

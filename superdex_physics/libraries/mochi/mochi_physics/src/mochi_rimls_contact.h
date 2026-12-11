@@ -181,9 +181,10 @@ void UpdateRimlsColliderStageStart(
  *
  * With empty colliderFeatureIndices, it detects the contacts of the given points with the surface
  * that @ref UpdateRimlsCollider last set, and outputs every field, with collider feature 0.
- * Otherwise, it is the second pass over contacts detected earlier, 1-to-1 with the points: it
- * outputs their positions relative to their material points in the given collider state, with an
- * infinite distance.
+ * Otherwise, it is the second pass over contacts detected earlier, at the stage start, 1-to-1 with
+ * the points: it outputs their positions relative to their material points in the given collider
+ * state, and their distances to the stage-start surface, which friction and damping use with
+ * explicit normals (an infinite distance, which cancels them, where there is no surface).
  *
  * The material point of a point is that of its stage-start position (see
  * CRimlsCollider::MaterialPoint), given in materialPositions, 1-to-1 with the points, or the point

@@ -215,14 +215,16 @@ void QueryRimlsCollider(
         materialPositions.empty() ? x : materialPositions[i], pointVertices, pointWeights);
   };
 
-  // Second pass over contacts detected earlier: positions relative to their material points in the
-  // given state. The distance is not evaluated: an infinite distance cancels friction and damping.
+  // Second pass over contacts detected earlier, at the stage start: positions relative to their
+  // material points in the given state, and the distance on the stage-start surface, which friction
+  // and damping use with ExperimentalEvalParams::explicitNormals.
   if (!colliderFeatureIndices.empty()) {
     MOCHI_ASSERT_VERBOSE(isize(colliderFeatureIndices) == numPoints);
     outIndices.resize_noinit(numPoints);
     std::iota(outIndices.begin(), outIndices.end(), 0);
     outPosColliding.resize_noinit(numPoints);
     outSdf.resize_noinit(numPoints);
+    DynamicArray<int> candidates;
     for (int i = 0; i < numPoints; ++i) {
       Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
       // The contacts had a material point when detected, from the same stage-start data.
@@ -234,9 +236,24 @@ void QueryRimlsCollider(
                   colliderDisplacements, MakeConstSpan(pointVertices), MakeConstSpan(pointWeights))
           : Real3{};
       outPosColliding[i] = relative;
-      outSdf.val[i] = kInf;
-      real const norm = Norm(relative);
-      outSdf.grad[i] = norm > 0_r ? relative / norm : Real3{0_r, 0_r, 1_r};
+      candidates.clear();
+      collider.hashTableStageStart.IteratePointsNearPosition(
+          x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+      std::sort(candidates.begin(), candidates.end());
+      real distance = 0_r;
+      Real3 grad;
+      if (!candidates.empty() &&
+          collider.meshStageStart.Evaluate(
+              x, MakeConstSpan(candidates), collider.params, distance, grad)) {
+        real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+        outSdf.val[i] = side * distance - thickness;
+        outSdf.grad[i] = side * grad;
+      } else {
+        // No surface: an infinite distance cancels friction and damping.
+        outSdf.val[i] = kInf;
+        real const norm = Norm(relative);
+        outSdf.grad[i] = norm > 0_r ? relative / norm : Real3{0_r, 0_r, 1_r};
+      }
     }
     return;
   }

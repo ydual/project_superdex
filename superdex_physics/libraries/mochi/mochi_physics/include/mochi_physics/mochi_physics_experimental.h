@@ -651,8 +651,8 @@ struct ImlsColliderParams {
  *
  * The contact response (penalty, friction and damping) is the same as for other colliders. Unlike
  * other deformable colliders, contacts with the surface can use elasto-plastic friction (see
- * ContactParams::preferElastoPlasticFriction): each contact is attached to a vertex of the surface,
- * and releases its friction preload when it moves on to another vertex.
+ * ContactParams::preferElastoPlasticFriction): each contact is attached to a material point of the
+ * surface, a smooth blend of the vertices near it, which keeps its friction preload across steps.
  *
  * @warning Experimental. Self-contact is not supported with an IMLS collider: it yields no
  * contacts. A colliding point that penetrates a soft actor deeper than the support radius finds no
