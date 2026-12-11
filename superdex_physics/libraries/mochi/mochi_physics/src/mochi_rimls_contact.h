@@ -68,6 +68,30 @@ struct CRimlsCollider : NoCopy {
   bool twoSided = true;
   DynamicArray<Real3> positionsScratch;
 
+  // Contacts of a colliding actor with the surface in a reference state: the anchor vertex of each
+  // of its contact samples, or -1 for a sample without contact.
+  struct FrozenContacts {
+    entt::entity colliding = entt::null;
+    DynamicArray<int> anchors;
+  };
+  // While frozen, the queries of the surface keep the contacts of the reference state and their
+  // anchor vertices, and only re-evaluate the distance and its gradients: samples that were not in
+  // contact stay out of contact, whatever their distance. Back-propagation freezes the contacts of
+  // the step it differentiates, so that the finite differences of its residual do not cross a
+  // change of anchor (see FreezeRimlsContacts).
+  bool frozen = false;
+  DynamicArray<FrozenContacts> frozenContacts;
+
+  /// @brief Anchor vertex of a sample of a colliding actor in the frozen reference state, or -1.
+  [[nodiscard]] int FrozenAnchor(entt::entity colliding, int sample) const {
+    for (FrozenContacts const& contacts : frozenContacts) {
+      if (contacts.colliding == colliding) {
+        return sample < isize(contacts.anchors) ? contacts.anchors[sample] : -1;
+      }
+    }
+    return -1;
+  }
+
   /**
    * @param[in] vertexNodesIn Node of each vertex, or empty if vertex i is node i.
    */
@@ -108,6 +132,9 @@ void UpdateRimlsCollider(
  * outputs their positions relative to the anchors in the given collider state, with an infinite
  * distance.
  *
+ * With non-empty frozenAnchors, 1-to-1 with the points, it detects the contacts of the points with a
+ * non-negative frozen anchor only, anchored to it, whatever their distance.
+ *
  * @param[in] colliderDisplacements Displacements of the collider in the state of the query.
  * @param[in] thickness Half thickness of a two-sided surface; zero for a one-sided one.
  * @param[in] tolerance Contacts are the points whose distance is below it.
@@ -130,7 +157,18 @@ void QueryRimlsCollider(
     int* outNDofs,
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outJacColliderFromWorld,
-    WideColliderJacDofs* outJacWorldFromDofsWide);
+    WideColliderJacDofs* outJacWorldFromDofsWide,
+    Span<int const> frozenAnchors = {});
+
+/**
+ * @brief Freezes the contacts of the given actors with RIMLS surfaces to those of the last
+ * collision detection at TimeStep::Current (see CRimlsCollider::frozen). The RIMLS colliders must
+ * be among the actors, with every actor that collides with them.
+ */
+void FreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors);
+
+/// @brief Undoes @ref FreezeRimlsContacts.
+void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors);
 
 namespace rimls_contact {
 void InitializeOnce(entt::registry& reg);

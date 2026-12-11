@@ -69,16 +69,16 @@ class ShellGradient : public test::MochiSceneTestBase {
   }
 
   // A square sheet in the xz plane, at height y, with velocity-regularized friction.
-  Actor* CreateSheet(real y) {
+  Actor* CreateSheet(real y, int cells = kCells, real size = kSize, Real2 xz = {}) {
     auto&& [coordinates, connectivity] =
-        UniformSquareTriangularMeshData(Int2{kCells, kCells}, Real2{kSize, kSize}, /*axis*/ 1);
+        UniformSquareTriangularMeshData(Int2{cells, cells}, Real2{size, size}, /*axis*/ 1);
     ShellActorParams params;
     params.name = "Sheet";
     params.shape = _mochiContext->CreateTriMeshShape(
         Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), test::ExpectOK{});
     params.material = ShellMaterialParamsFrom3dIsotropic(
         1e6_r, 0.3_r, 500_r, 2e-3_r, test::ExpectOK{});
-    params.worldFromLocal.SetTranslation(Real3{0_r, y, 0_r});
+    params.worldFromLocal.SetTranslation(Real3{xz[0], y, xz[1]});
     params.contact.coulombFrictionCoefficient = 0.5_r;
     params.contact.preferElastoPlasticFriction = false;
     params.pointCloudCollider.radius = 5e-3_r;
@@ -326,6 +326,43 @@ TEST_F(ShellGradient, PushOnGround) {
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
   auto const rollout = PushRollout(sheet, dofs, forces);
   ExpectMatch(Run(sheet, rollout, {0.3_r, 1.5_r}));
+}
+
+// A small sheet on a larger one lying on a static plane, both with IMLS colliders, so the small
+// sheet's points collide with the large sheet's smooth surface and the reverse. The small sheet is
+// pushed along x: it sticks for small theta and slides for larger ones, while friction with the
+// plane holds the large sheet.
+TEST_F(ShellGradient, PushOnImlsSheet) {
+  test::CreateGroundPlane(_mochiContext, _scene);
+  real constexpr kEdge = kSize / kCells;
+  Actor* bottom = CreateSheet(4e-3_r, 6, 6 * kEdge);
+  // Off the grid of the large sheet: a point of one sheet equidistant from two vertices of the
+  // other would have no well-defined anchor vertex.
+  Actor* top = CreateSheet(14e-3_r, 2, 2 * kEdge, Real2{0.011_r, 0.007_r});
+  ImlsColliderParams const imls{.radius = 2.5_r * kEdge};
+  EnableImlsCollider(bottom, imls, test::ExpectOK{});
+  EnableImlsCollider(top, imls, test::ExpectOK{});
+  MakeDifferentiable();
+  for (int i = 0; i < 30; ++i) {
+    _scene->Step(kDt);
+  }
+  int const numNodes = top->GetNumDofs() / 3;
+  std::vector<int> dofs;
+  std::vector<real> forces;
+  real const weight = top->GetMass(test::ExpectOK{}) * 9.8_r;
+  for (int n = 0; n < numNodes; ++n) {
+    dofs.push_back(3 * n);
+    forces.push_back(0.5_r * weight / static_cast<real>(numNodes));
+  }
+  // See PushOnGround.
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  // Over longer rollouts the sticking contacts switch anchor vertices, and the loss is no longer
+  // smooth in theta for finite differences to check (at 20 steps for theta 0.3).
+  auto rollout = PushRollout(top, dofs, forces);
+  rollout.numSteps = 15;
+  ExpectMatch(Run(top, rollout, {0.3_r, 1.5_r}), 3e-3_r);
 }
 
 TEST_F(ShellGradient, RejectsElastoPlasticFriction) {

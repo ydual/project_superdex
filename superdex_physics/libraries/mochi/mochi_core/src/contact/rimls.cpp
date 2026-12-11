@@ -288,7 +288,9 @@ bool RimlsMesh::EvaluateContact(
     Real3& outGradX,
     int& outAnchorVertex,
     DynamicArray<int>& outVertexIndices,
-    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const {
+    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+    int fixedAnchorVertex) const {
+  MOCHI_ASSERT(fixedAnchorVertex < NumVertices(), "Invalid fixed anchor vertex.");
   outAnchorVertex = -1;
   outVertexJacs.clear();
   DynamicArray<Real3> vertexGrads;
@@ -322,10 +324,21 @@ bool RimlsMesh::EvaluateContact(
   }
 
   // Tangential part (I - ĝ ĝᵀ), on the anchor vertex. outVertexIndices is sorted, and holds the
-  // anchor, which is in the support.
-  auto const it =
-      std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), outAnchorVertex);
-  MOCHI_ASSERT(it != outVertexIndices.end() && *it == outAnchorVertex);
+  // anchor with the largest weight, which is in the support. A fixed anchor may be outside it: it
+  // is then inserted, with no normal part.
+  if (fixedAnchorVertex >= 0) {
+    outAnchorVertex = fixedAnchorVertex;
+  }
+  auto it = std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), outAnchorVertex);
+  if (it == outVertexIndices.end() || *it != outAnchorVertex) {
+    MOCHI_ASSERT(fixedAnchorVertex >= 0, "The anchor must be in the support.");
+    auto const index = it - outVertexIndices.begin();
+    outVertexIndices.push_back(outAnchorVertex);
+    std::rotate(outVertexIndices.begin() + index, outVertexIndices.end() - 1, outVertexIndices.end());
+    outVertexJacs.push_back(NdArray<real, 3, 3>{});
+    std::rotate(outVertexJacs.begin() + index, outVertexJacs.end() - 1, outVertexJacs.end());
+    it = outVertexIndices.begin() + index;
+  }
   auto& anchorJac = outVertexJacs[it - outVertexIndices.begin()];
   for (int r = 0; r < 3; ++r) {
     for (int c = 0; c < 3; ++c) {

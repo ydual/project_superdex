@@ -776,7 +776,7 @@ static void QueryRimls(
     TransformRT const& worldFromColliding,
     TransformRT const& worldFromCollider,
     Span<Real3 const> positionsInColliding,
-    Span<int const> /* indicesToQuery */,
+    Span<int const> indicesToQuery,
     ContactDetectionParams const& detectionParams,
     Span<int const> colliderFeatureIndices,
     DynamicArray<int>& outIndices,
@@ -791,6 +791,16 @@ static void QueryRimls(
     WideColliderJacDofs* outDofsJacWide) {
   static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
   auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  // Frozen contacts only apply to the detection of contacts at the current state. indicesToQuery
+  // maps the points to the samples of the colliding actor, or is empty if they are the samples.
+  DynamicArray<int> frozenAnchors;
+  if (kTimeStep == TimeStep::Current && rimlsCollider.frozen && colliderFeatureIndices.empty()) {
+    frozenAnchors.resize_noinit(isize(positionsInColliding));
+    for (int i = 0; i < isize(positionsInColliding); ++i) {
+      int const sample = indicesToQuery.empty() ? i : indicesToQuery[i];
+      frozenAnchors[i] = rimlsCollider.FrozenAnchor(colliding, sample);
+    }
+  }
   QueryRimlsCollider(
       rimlsCollider,
       reg.get<CFinalDisplacementRef<kTimeStep> const>(collider).value,
@@ -809,7 +819,8 @@ static void QueryRimls(
       outNDofs,
       outColliderIntegrationWeights,
       outMapJac,
-      outDofsJacWide);
+      outDofsJacWide,
+      MakeConstSpan(frozenAnchors));
 }
 
 /*

@@ -22,6 +22,7 @@
 #include "mochi_contact_anchors.h"
 #include "mochi_joint_friction.h"
 #include "mochi_materials.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rigid.h"
 #include "mochi_simulation.h"
 #include "mochi_solve.h"
@@ -32,6 +33,7 @@
 #include <mochi_core/solvers/linear_solver.h>
 #include <mochi_core/solvers/newton_solver.h>
 #include <mochi_core/utils/assembly_params.h>
+#include <mochi_core/utils/defer.h>
 #include <mochi_core/utils/task_scheduler.h>
 
 #include <algorithm>
@@ -629,6 +631,31 @@ static void BackPropagationSolveIslandAsync(
   // The state pair and contact data were prepared by PrepareBackPropagation(). Initialize
   // the local solution vector from the prepared current actor states without rerunning preparation.
   GetSolutions(problemForward.solution, reg, descendants.actors, /*baseOffset*/ 0);
+
+  // Freeze the contacts with RIMLS surfaces to those at the solution: the finite differences of the
+  // residual below must not cross a change of the anchor vertex of a contact, which moves the
+  // contact tangentially (see CRimlsCollider::frozen).
+  bool const hasRimlsColliders = std::ranges::any_of(
+      descendants.actors, [&](entt::entity e) { return reg.all_of<CRimlsCollider>(e); });
+  if (hasRimlsColliders) {
+    // Detect the contacts at the solution, with an assembly of the residual: the assembly also
+    // updates the data that collision detection reads.
+    AssemblyParams const captureParams = {
+        .assemObj = false, .assemRes = true, .assemDRes = false, .gradTarget = GradTarget::Current};
+    problemForward.SetAssemblyFunction(
+        [&](SnleProblem<real>& problem, AssemblyParams const& /* params */) {
+          solver::AssembleIslandPipeline(reg, island, captureParams, problem);
+        });
+    solver::PostNewSolutionLocalPipeline(reg, island, problemForward.solution);
+    problemForward.InvalidateCachedData();
+    problemForward.UpdateResidual();
+    FreezeRimlsContacts(reg, descendants.actors);
+  }
+  MOCHI_DEFER({
+    if (hasRimlsColliders) {
+      UnfreezeRimlsContacts(reg, descendants.actors);
+    }
+  });
 
   // Stack memory for 3 vectors of max size. The filo stack allocator requires that vectors are
   // deallocated in reverse order, so we allocate all at max size upfront.

@@ -16,6 +16,7 @@
 
 #include "mochi_rimls_contact.h"
 
+#include "mochi_active_collisions.h"
 #include "mochi_contact.h"
 #include "mochi_discretization_components.h"
 #include "mochi_point_cloud_contact.h"
@@ -112,8 +113,10 @@ void QueryRimlsCollider(
     int* outNDofs,
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outJacColliderFromWorld,
-    WideColliderJacDofs* outJacWorldFromDofsWide) {
+    WideColliderJacDofs* outJacWorldFromDofsWide,
+    Span<int const> frozenAnchors) {
   MOCHI_PROFILE_SCOPE();
+  MOCHI_ASSERT_VERBOSE(frozenAnchors.empty() || isize(frozenAnchors) == isize(positionsInColliding));
 
   // The gradient of the RIMLS distance is close to unitary, but not exactly.
   outIsSdfGradUnitary = false;
@@ -169,7 +172,12 @@ void QueryRimlsCollider(
     DynamicArray<NdArray<real, 3, 3>> vertexJacs;
     DynamicArray<int> rowInds;
     DynamicArray<Vec4r> rowJac;
+    bool const frozen = !frozenAnchors.empty();
     for (int i = 0; i < numPoints; ++i) {
+      int const fixedAnchor = frozen ? frozenAnchors[i] : -1;
+      if (frozen && fixedAnchor < 0) {
+        continue;
+      }
       Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
       candidates.clear();
       collider.hashTable.IteratePointsNearPosition(x, [&](int vertexIndex) {
@@ -192,7 +200,8 @@ void QueryRimlsCollider(
               grad,
               anchor,
               vertexIndices,
-              vertexJacs)) {
+              vertexJacs,
+              fixedAnchor)) {
         continue;
       }
 
@@ -200,7 +209,7 @@ void QueryRimlsCollider(
       // the contact distance is d, negative inside.
       real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
       real const contactDistance = side * distance - thickness;
-      if (!(contactDistance < tolerance)) {
+      if (!frozen && !(contactDistance < tolerance)) {
         continue;
       }
 
@@ -233,6 +242,63 @@ void QueryRimlsCollider(
 
   if (outNDofs != nullptr) {
     *outNDofs = maxRowSize;
+  }
+}
+
+void FreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors) {
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->frozen = true;
+      collider->frozenContacts.clear();
+    }
+  }
+  for (entt::entity const colliding : actors) {
+    auto const* collisions =
+        reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::Current> const>(colliding);
+    if (!collisions) {
+      continue;
+    }
+    for (ActiveCollision const& collision : *collisions) {
+      auto* collider = reg.try_get<CRimlsCollider>(collision.colliderEntity);
+      if (!collider) {
+        continue;
+      }
+      MOCHI_ASSERT(
+          collider->frozen, "The RIMLS collider must be among the actors whose contacts are frozen.");
+      auto it = std::find_if(
+          collider->frozenContacts.begin(),
+          collider->frozenContacts.end(),
+          [&](CRimlsCollider::FrozenContacts const& c) { return c.colliding == colliding; });
+      if (it == collider->frozenContacts.end()) {
+        collider->frozenContacts.push_back({.colliding = colliding});
+        it = collider->frozenContacts.end() - 1;
+      }
+      ContactDetectionResult const& result = collision.collisionResult;
+      MOCHI_ASSERT_VERBOSE(
+          result.colliderFeatureIndices.size() == result.sampleIndices.size(),
+          "Expected an anchor vertex per contact.");
+      for (int k = 0; k < isize(result.sampleIndices); ++k) {
+        int const sample = result.sampleIndices[k];
+        if (sample >= isize(it->anchors)) {
+          it->anchors.resize(sample + 1, -1);
+        }
+        // The contacts that the stage-start pass appends follow the detected ones, and may have the
+        // same sample with another anchor. Keep the detected contact: the stage-start pass appends
+        // the others again at each evaluation.
+        if (it->anchors[sample] < 0) {
+          it->anchors[sample] = result.colliderFeatureIndices[k];
+        }
+      }
+    }
+  }
+}
+
+void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors) {
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->frozen = false;
+      collider->frozenContacts.clear();
+    }
   }
 }
 

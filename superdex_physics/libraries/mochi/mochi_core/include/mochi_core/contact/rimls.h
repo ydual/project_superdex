@@ -174,6 +174,9 @@ class RimlsMesh {
    * @param[out] outAnchorVertex The anchor vertex a.
    * @param[out] outVertexIndices Vertices the contact depends on, sorted and unique.
    * @param[out] outVertexJacs M_j of each vertex in outVertexIndices, 1-to-1, row-major.
+   * @param[in] fixedAnchorVertex If non-negative, the anchor vertex to use instead of the vertex
+   * with the largest weight, for example the anchor of the contact in a reference state. It is
+   * added to outVertexIndices if it is outside the support.
    *
    * @return False if no candidate is within the support radius of x, or the gradient vanishes.
    */
@@ -185,7 +188,8 @@ class RimlsMesh {
       Real3& outGradX,
       int& outAnchorVertex,
       DynamicArray<int>& outVertexIndices,
-      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const;
+      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+      int fixedAnchorVertex = -1) const;
 
  private:
   // Evaluates the distance and gradients; optionally returns the vertex in the support with the

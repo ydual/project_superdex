@@ -381,3 +381,78 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
     ExpectNear3(indices[i] == anchor ? t : Real3{}, tTM, 1e-4_r, "tangential part");
   }
 }
+
+// A fixed anchor, in or outside the support, only moves the tangential part of the Jacobians.
+TEST(RimlsMesh, ContactJacobiansWithFixedAnchor) {
+  DynamicArray<Real3> positions;
+  DynamicArray<Int3> tris;
+  MakeGridMesh(8, 0.15_r, positions, tris);
+  int const numVertices = static_cast<int>(positions.size());
+  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
+  mesh.UpdatePositions(MakeConstSpan(positions));
+  DynamicArray<int> const candidates = AllIndices(numVertices);
+  RimlsParams const params{.radius = 0.4_r, .sigmaR = 0.3_r, .sigmaN = 0.5_r};
+  Real3 const x = {0.05_r, 0.12_r, 0.14_r};
+
+  real d = 0_r;
+  Real3 grad;
+  int freeAnchor = -1;
+  DynamicArray<int> freeIndices;
+  DynamicArray<NdArray<real, 3, 3>> freeJacs;
+  ASSERT_TRUE(mesh.EvaluateContact(
+      x, MakeConstSpan(candidates), params, d, grad, freeAnchor, freeIndices, freeJacs));
+
+  // Another vertex in the support, and the vertex farthest from x, outside it.
+  int const inSupport = freeIndices[0] == freeAnchor ? freeIndices[1] : freeIndices[0];
+  int outside = 0;
+  for (int v = 0; v < numVertices; ++v) {
+    if (Norm(positions[v] - x) > Norm(positions[outside] - x)) {
+      outside = v;
+    }
+  }
+  ASSERT_GT(Norm(positions[outside] - x), params.radius);
+
+  Real3 const gHat = Normalize(grad);
+  Real3 const t = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
+  for (int const fixed : {inSupport, outside}) {
+    real dFixed = 0_r;
+    Real3 gradFixed;
+    int anchor = -1;
+    DynamicArray<int> indices;
+    DynamicArray<NdArray<real, 3, 3>> jacs;
+    ASSERT_TRUE(mesh.EvaluateContact(
+        x, MakeConstSpan(candidates), params, dFixed, gradFixed, anchor, indices, jacs, fixed));
+    EXPECT_EQ(anchor, fixed);
+    EXPECT_EQ(d, dFixed);
+    EXPECT_TRUE(std::is_sorted(indices.begin(), indices.end()));
+    EXPECT_EQ(indices.size(), freeIndices.size() + (fixed == outside ? 1 : 0));
+    ASSERT_EQ(indices.size(), jacs.size());
+    NdArray<real, 3, 3> sum = {};
+    for (size_t i = 0; i < indices.size(); ++i) {
+      // The normal part is unchanged: -gᵀ M_j is the same as without a fixed anchor.
+      auto const free = std::lower_bound(freeIndices.begin(), freeIndices.end(), indices[i]);
+      Real3 expectedGTM;
+      if (free != freeIndices.end() && *free == indices[i]) {
+        auto const& freeJac = freeJacs[free - freeIndices.begin()];
+        for (int c = 0; c < 3; ++c) {
+          expectedGTM[c] = -(grad[0] * freeJac[0][c] + grad[1] * freeJac[1][c] +
+                             grad[2] * freeJac[2][c]);
+        }
+      }
+      Real3 gTM, tTM;
+      for (int c = 0; c < 3; ++c) {
+        gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
+        tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
+      }
+      ExpectNear3(expectedGTM, gTM, 1e-4_r, "normal part");
+      // Tangentially, only the fixed anchor moves the material point.
+      ExpectNear3(indices[i] == fixed ? t : Real3{}, tTM, 1e-4_r, "tangential part");
+      sum += jacs[i];
+    }
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(sum[r][c], r == c ? 1_r : 0_r, 1e-4_r);
+      }
+    }
+  }
+}
