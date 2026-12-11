@@ -119,10 +119,10 @@ class ShellGradient : public test::MochiSceneTestBase {
     return loss;
   }
 
-  // Returns {finite-difference, analytic} gradients of the loss wrt theta, for each theta. Starts
-  // every rollout from the current state of the scene.
+  // Returns {finite-difference, analytic} gradients of the loss wrt theta, for each theta, with
+  // central differences of step fdStep. Starts every rollout from the current state of the scene.
   std::vector<std::pair<real, real>>
-  Run(Actor* sheet, Rollout const& rollout, std::vector<real> const& thetas) {
+  Run(Actor* sheet, Rollout const& rollout, std::vector<real> const& thetas, real fdStep = 1e-4_r) {
     StateHandle const initial = _scene->CaptureState(test::ExpectOK{});
     MOCHI_DEFER(_scene->ReleaseState(initial));
 
@@ -167,7 +167,7 @@ class ShellGradient : public test::MochiSceneTestBase {
     std::vector<std::pair<real, real>> grads;
     for (real const theta : thetas) {
       real const analytic = analyticGradient(theta);
-      real constexpr kEps = 1e-4_r;
+      real const kEps = fdStep;
       simulate(theta + kEps, nullptr, nullptr);
       real const lossPlus = Loss(sheet);
       simulate(theta - kEps, nullptr, nullptr);
@@ -185,6 +185,8 @@ class ShellGradient : public test::MochiSceneTestBase {
   }
 
   // A push on a few DoFs for the first steps: one force value per DoF at theta = 1, in world frame.
+  std::pair<Actor*, Rollout> SetUpPushOnImlsSheet();
+
   static Rollout PushRollout(Actor* sheet, std::vector<int> dofs, std::vector<real> forces) {
     int constexpr kPushSteps = 10;
     Rollout rollout;
@@ -329,15 +331,14 @@ TEST_F(ShellGradient, PushOnGround) {
 }
 
 // A small sheet on a larger one lying on a static plane, both with IMLS colliders, so the small
-// sheet's points collide with the large sheet's smooth surface and the reverse. The small sheet is
-// pushed along x: it sticks for small theta and slides for larger ones, while friction with the
-// plane holds the large sheet.
-TEST_F(ShellGradient, PushOnImlsSheet) {
+// sheet's points collide with the large sheet's smooth surface and the reverse. Returns the small
+// sheet, at rest, and a rollout that pushes it along x: it sticks for small theta and slides for
+// larger ones, while friction with the plane holds the large sheet.
+std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet() {
   test::CreateGroundPlane(_mochiContext, _scene);
   real constexpr kEdge = kSize / kCells;
   Actor* bottom = CreateSheet(4e-3_r, 6, 6 * kEdge);
-  // Off the grid of the large sheet: a point of one sheet equidistant from two vertices of the
-  // other would have no well-defined anchor vertex.
+  // Off the grid of the large sheet, so that the contacts are not symmetric.
   Actor* top = CreateSheet(14e-3_r, 2, 2 * kEdge, Real2{0.011_r, 0.007_r});
   ImlsColliderParams const imls{.radius = 2.5_r * kEdge};
   EnableImlsCollider(bottom, imls, test::ExpectOK{});
@@ -358,11 +359,28 @@ TEST_F(ShellGradient, PushOnImlsSheet) {
   auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
   params.verbosity = VerbosityLevel::Silent;
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
-  // Over longer rollouts the sticking contacts switch anchor vertices, and the loss is no longer
-  // smooth in theta for finite differences to check (at 20 steps for theta 0.3).
-  auto rollout = PushRollout(top, dofs, forces);
-  rollout.numSteps = 15;
-  ExpectMatch(Run(top, rollout, {0.3_r, 1.5_r}), 3e-3_r);
+  return {top, PushRollout(top, dofs, forces)};
+}
+
+TEST_F(ShellGradient, PushOnImlsSheet) {
+  auto const [top, rollout] = SetUpPushOnImlsSheet();
+  ExpectMatch(Run(top, rollout, {0.3_r, 1.5_r}), 1e-3_r);
+}
+
+// While the small sheet sticks, the loss is smooth in theta over long rollouts: the contacts are
+// attached to blends of vertices that move smoothly, so finite differences of any step agree with
+// the gradient. With contacts attached to their nearest vertex, which switches between nearby
+// vertices, they disagreed by orders of magnitude after 20 steps. A sliding sheet changes its
+// contacts as it moves, which makes the loss non-smooth after about 30 steps.
+TEST_F(ShellGradient, StickingOnImlsSheetIsSmooth) {
+  auto [top, rollout] = SetUpPushOnImlsSheet();
+  rollout.numSteps = 30;
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  for (real const fdStep : {1e-3_r, 1e-4_r, 1e-5_r}) {
+    _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+    ExpectMatch(Run(top, rollout, {0.3_r}, fdStep), 1e-3_r);
+  }
 }
 
 TEST_F(ShellGradient, RejectsElastoPlasticFriction) {

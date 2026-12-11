@@ -791,14 +791,41 @@ static void QueryRimls(
     WideColliderJacDofs* outDofsJacWide) {
   static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
   auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
-  // Frozen contacts only apply to the detection of contacts at the current state. indicesToQuery
-  // maps the points to the samples of the colliding actor, or is empty if they are the samples.
-  DynamicArray<int> frozenAnchors;
-  if (kTimeStep == TimeStep::Current && rimlsCollider.frozen && colliderFeatureIndices.empty()) {
-    frozenAnchors.resize_noinit(isize(positionsInColliding));
-    for (int i = 0; i < isize(positionsInColliding); ++i) {
-      int const sample = indicesToQuery.empty() ? i : indicesToQuery[i];
-      frozenAnchors[i] = rimlsCollider.FrozenAnchor(colliding, sample);
+  // indicesToQuery maps the points to the samples of the colliding actor, or is empty if they are
+  // the samples.
+  auto sampleOf = [&](int i) { return indicesToQuery.empty() ? i : indicesToQuery[i]; };
+  int const numPoints = isize(positionsInColliding);
+  // At the current time, the material points are those at the stage-start positions of the
+  // samples. Queries at the stage start, and second passes, which are at the stage start, use the
+  // points themselves.
+  DynamicArray<Real3> materialPositions;
+  DynamicArray<int> frozenContacts;
+  Span<int> captured;
+  if constexpr (kTimeStep == TimeStep::Current) {
+    if (colliderFeatureIndices.empty()) {
+      RimlsSampleFrame const frame =
+          GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider);
+      materialPositions.resize_noinit(numPoints);
+      for (int i = 0; i < numPoints; ++i) {
+        materialPositions[i] = frame(sampleOf(i));
+      }
+      // Frozen and captured contacts, per sample (see CRimlsCollider::frozen).
+      if (rimlsCollider.frozen || rimlsCollider.capturing) {
+        CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
+        MOCHI_ASSERT(contacts, "The colliding actor must be among the actors with frozen contacts.");
+        if (rimlsCollider.frozen) {
+          frozenContacts.resize_noinit(numPoints);
+          for (int i = 0; i < numPoints; ++i) {
+            frozenContacts[i] = contacts->inContact[sampleOf(i)];
+          }
+        } else if (indicesToQuery.empty()) {
+          captured = MakeSpan(contacts->inContact);
+        } else {
+          // Captured into a buffer of the points, then scattered to the samples.
+          frozenContacts.resize(numPoints, 0);
+          captured = MakeSpan(frozenContacts);
+        }
+      }
     }
   }
   QueryRimlsCollider(
@@ -820,8 +847,56 @@ static void QueryRimls(
       outColliderIntegrationWeights,
       outMapJac,
       outDofsJacWide,
-      MakeConstSpan(frozenAnchors));
+      MakeConstSpan(materialPositions),
+      rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
+      captured);
+  if constexpr (kTimeStep == TimeStep::Current) {
+    if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
+      CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
+      for (int i = 0; i < numPoints; ++i) {
+        if (captured[i] != 0) {
+          contacts->inContact[sampleOf(i)] = 1;
+        }
+      }
+    }
+  }
 }
+
+template <TimeStep kTimeStep>
+RimlsSampleFrame mochi::GetRimlsSampleFrame(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider) {
+  static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
+  // Actors with a deforming surface store their stage-start samples apart; the samples of others
+  // are in their local frame at all times.
+  auto const* samplesStageStart = kTimeStep == TimeStep::StageStart
+      ? reg.try_get<CContactSamples<TimeStep::StageStart> const>(colliding)
+      : nullptr;
+  Span<Real3 const> const samples = samplesStageStart
+      ? MakeConstSpan(samplesStageStart->positions)
+      : MakeConstSpan(reg.get<CContactSamples<TimeStep::Current> const>(colliding).positions);
+  TransformRT const worldFromColliding = GetRootTransform<kTimeStep>(
+      reg.get<CTimeIntegratorState const>(colliding),
+      reg,
+      colliding,
+      reg.get<CRootTransform const>(colliding));
+  TransformRT const worldFromCollider = GetRootTransform<kTimeStep>(
+      reg.get<CTimeIntegratorState const>(collider),
+      reg,
+      collider,
+      reg.get<CRootTransform const>(collider));
+  return {.samples = samples, .colliderFromColliding = Invert(worldFromCollider) * worldFromColliding};
+}
+
+template RimlsSampleFrame mochi::GetRimlsSampleFrame<TimeStep::Current>(
+    entt::registry const&,
+    entt::entity,
+    entt::entity);
+template RimlsSampleFrame mochi::GetRimlsSampleFrame<TimeStep::StageStart>(
+    entt::registry const&,
+    entt::entity,
+    entt::entity);
 
 /*
   Get the query function pointer for full collision detection (points and distances)
@@ -1028,7 +1103,7 @@ static void QueryPointCloudPointsOnly(
 }
 
 // Points-only query for colliders with a RIMLS surface: the stage-start positions of the contacts
-// relative to their anchor vertices.
+// relative to their material points.
 static void QueryRimlsPointsOnly(
     entt::registry const& reg,
     entt::entity collider,
@@ -5964,19 +6039,19 @@ void mochi::CollisionDetectionPipeline(entt::registry& reg, CIslandDescendants c
         sem, "UpdateSpatialHashTable", &UpdateSpatialHashTable<kTimeStep>, reg, actors);
   }
 
-  // Likewise for the RIMLS surfaces of shell and soft colliders.
+  // Likewise for the RIMLS surfaces of shell and soft colliders, and their stage-start surfaces,
+  // which define the material points of the contacts.
+  constexpr auto updateRimlsCollider = [] {
+    if constexpr (kTimeStep == TimeStep::Current) {
+      return &UpdateRimlsCollider;
+    } else {
+      return &UpdateRimlsColliderStageStart;
+    }
+  }();
   ecs::ScheduleInvokeForEach(
-      sem,
-      "UpdateRimlsCollider",
-      &UpdateRimlsCollider<kTimeStep>,
-      reg,
-      descendants.shellActors);
+      sem, "UpdateRimlsCollider", updateRimlsCollider, reg, descendants.shellActors);
   ecs::ScheduleInvokeForEach(
-      sem,
-      "UpdateRimlsCollider",
-      &UpdateRimlsCollider<kTimeStep>,
-      reg,
-      descendants.softActors);
+      sem, "UpdateRimlsCollider", updateRimlsCollider, reg, descendants.softActors);
 
   // The above must complete before collision detection can start.
   sem.Wait();

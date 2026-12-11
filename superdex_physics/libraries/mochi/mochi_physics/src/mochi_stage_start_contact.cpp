@@ -131,23 +131,33 @@ static void TransformToColliderSpacePointCloud(
   });
 }
 
-// Positions relative to the anchor vertices of the contacts, like QueryRimlsCollider.
+// Positions relative to the material points of the contacts, like QueryRimlsCollider.
 static void TransformToColliderSpaceRimls(
     entt::registry const& reg,
+    entt::entity colliding,
     entt::entity collider,
     CContactSamples<TimeStep::Current> const& samples,
-    ContactDetectionResult const& stageStart,
     VMatrix4x4r const& colliderFromCollidingT,
     Span<ContactCorrespondence::Pair const> missingSamples,
     Span<Real3> outPos) {
   auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
   auto const& disp = reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider).value;
+  RimlsSampleFrame const frameStageStart =
+      GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider);
+  DynamicArray<int> pointVertices;
+  DynamicArray<real> pointWeights;
   for (int i = 0; i < missingSamples.size(); ++i) {
-    auto const& [sampleIdx, contactIdx] = missingSamples[i];
+    int const sampleIdx = missingSamples[i].first;
     Vec4r const collidingSamplePos = ToSimd(samples.positions[sampleIdx], 1_r);
-    Real3 const anchorPosition =
-        rimlsCollider.VertexPosition(disp, stageStart.colliderFeatureIndices[contactIdx]);
-    outPos[i] = ToReal3(DotVecMat4x4(collidingSamplePos, colliderFromCollidingT)) - anchorPosition;
+    Real3 const x = ToReal3(DotVecMat4x4(collidingSamplePos, colliderFromCollidingT));
+    // The stage-start contact had a material point, from the same stage-start data.
+    bool const found =
+        rimlsCollider.MaterialPoint(frameStageStart(sampleIdx), pointVertices, pointWeights);
+    MOCHI_ASSERT_VERBOSE(found, "A stage-start contact must have a material point.");
+    outPos[i] = found ? x -
+            rimlsCollider.MaterialPointPosition(
+                disp, MakeConstSpan(pointVertices), MakeConstSpan(pointWeights))
+                      : Real3{};
   }
 }
 
@@ -208,9 +218,9 @@ static void AddPerCollisionMissingStageStartContacts(
   if (isRimlsCollider) {
     TransformToColliderSpaceRimls(
         reg,
+        colliding,
         collider,
         samples,
-        stageStart,
         colliderFromCollidingT,
         missingSamples,
         posCollidingMissing);

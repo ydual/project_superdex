@@ -562,22 +562,12 @@ TEST_F(MochiRimlsSoftBunnyScene, EnableBuildsSurfaceOnBoundaryNodes) {
   // One-sided: the distance is negative inside the body and positive outside, with an outward
   // gradient.
   DynamicArray<int> candidates;
-  DynamicArray<int> vertexIndices;
-  DynamicArray<NdArray<real, 3, 3>> vertexJacs;
   auto const evaluate = [&](Real3 const& x, real& outDistance, Real3& outGrad) {
     candidates.clear();
     collider.hashTable.IteratePointsNearPosition(x, [&](int v) { candidates.push_back(v); });
     std::sort(candidates.begin(), candidates.end());
-    int anchor = -1;
-    return collider.mesh.EvaluateContact(
-        x,
-        MakeConstSpan(candidates),
-        collider.params,
-        outDistance,
-        outGrad,
-        anchor,
-        vertexIndices,
-        vertexJacs);
+    return collider.mesh.Evaluate(
+        x, MakeConstSpan(candidates), collider.params, outDistance, outGrad);
   };
   real distance = 0_r;
   Real3 grad;

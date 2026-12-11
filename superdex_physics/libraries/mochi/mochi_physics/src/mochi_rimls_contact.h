@@ -28,6 +28,8 @@
 #include <mochi_core/utils/vmatrix.h>
 #include <mochi_physics/mochi_physics_experimental.h>
 
+#include <functional>
+
 namespace mochi {
 
 /**
@@ -42,18 +44,25 @@ namespace mochi {
  * - Soft actors: the boundary of the tetrahedral mesh, wound outward. The surface is one-sided: the
  *   contact distance is d, negative inside.
  *
- * A contact is a colliding sample within the contact range of the surface. It is anchored to a
- * vertex of the surface (its collider feature), which moves the contact tangentially, while the
- * normal coupling to the actor's DoFs is the exact gradient of the distance (see
- * rimls::RimlsMesh::EvaluateContact). Contact positions are relative to that vertex, so the contacts
- * keep friction anchors (see TagDeformableFrictionAnchors).
+ * A contact is a colliding sample within the contact range of the surface. It is attached to a
+ * material point of the surface, a blend Σ_j w_j p_j of the vertices near the sample, which moves
+ * the contact tangentially, while the normal coupling to the actor's DoFs is the exact gradient of
+ * the distance (see rimls::RimlsMesh::EvaluateContact). The weights are those of the stage-start
+ * surface at the stage-start position of the sample (see MaterialPoint): they are fixed during a
+ * step, and depend smoothly on the stage-start state, unlike the choice of a nearest vertex. Contact
+ * positions are relative to the material point, and every contact has collider feature 0, so the
+ * contacts keep friction anchors across steps (see TagDeformableFrictionAnchors and
+ * RebaseRimlsFrictionAnchors).
  *
  * @note mesh and hashTable are scratch state, overwritten with the vertices of the state being
- * evaluated (see UpdateRimlsCollider), like CSpatialHashTable.
+ * evaluated (see UpdateRimlsCollider), like CSpatialHashTable. meshStageStart and
+ * hashTableStageStart likewise hold the stage-start vertices.
  * @note Limitations: no self-contact (a self pair yields no contacts), a sample deeper than the
  * support radius below a one-sided surface finds no vertices and so no contact, and with
  * ExperimentalEvalParams::explicitNormals the stage-start distance is not evaluated, which cancels
- * friction and damping for these contacts.
+ * friction and damping for these contacts. A sample with no vertex in its support at its stage-start
+ * position, which moved farther than the support radius in a step, has no material point and so no
+ * contact.
  */
 struct CRimlsCollider : NoCopy {
   rimls::RimlsParams params;
@@ -67,30 +76,54 @@ struct CRimlsCollider : NoCopy {
   // Whether the surface is a two-sided shell rather than the boundary of a volume.
   bool twoSided = true;
   DynamicArray<Real3> positionsScratch;
+  // The surface at the stage start, which defines the material points of the contacts.
+  rimls::RimlsMesh meshStageStart;
+  SpatialHashTable hashTableStageStart;
+  DynamicArray<Real3> positionsScratchStageStart;
 
-  // Contacts of a colliding actor with the surface in a reference state: the anchor vertex of each
-  // of its contact samples, or -1 for a sample without contact.
+  // Contacts of a colliding actor with the surface in a reference state: whether each of its
+  // contact samples was in contact.
   struct FrozenContacts {
     entt::entity colliding = entt::null;
-    DynamicArray<int> anchors;
+    DynamicArray<int> inContact;
   };
-  // While frozen, the queries of the surface keep the contacts of the reference state and their
-  // anchor vertices, and only re-evaluate the distance and its gradients: samples that were not in
-  // contact stay out of contact, whatever their distance. Back-propagation freezes the contacts of
-  // the step it differentiates, so that the finite differences of its residual do not cross a
-  // change of anchor (see FreezeRimlsContacts).
+  // While frozen, the queries of the surface keep the contacts of the reference state, and only
+  // re-evaluate them: samples that were in contact stay in contact, and others stay out of contact,
+  // whatever their distance. Back-propagation freezes the contacts of the step it differentiates, so
+  // that the finite differences of its residual do not cross a change of the contacts (see
+  // FreezeRimlsContacts). While capturing, the detection of the contacts at TimeStep::Current
+  // records them; each colliding actor writes its own entry, which it alone queries.
   bool frozen = false;
-  DynamicArray<FrozenContacts> frozenContacts;
+  bool capturing = false;
+  mutable DynamicArray<FrozenContacts> frozenContacts;
 
-  /// @brief Anchor vertex of a sample of a colliding actor in the frozen reference state, or -1.
-  [[nodiscard]] int FrozenAnchor(entt::entity colliding, int sample) const {
-    for (FrozenContacts const& contacts : frozenContacts) {
+  /// @brief Entry of a colliding actor in frozenContacts, or nullptr.
+  [[nodiscard]] FrozenContacts* FindFrozenContacts(entt::entity colliding) const {
+    for (FrozenContacts& contacts : frozenContacts) {
       if (contacts.colliding == colliding) {
-        return sample < isize(contacts.anchors) ? contacts.anchors[sample] : -1;
+        return &contacts;
       }
     }
-    return -1;
+    return nullptr;
   }
+
+  /**
+   * @brief Material point of a contact (see rimls::RimlsMesh::MaterialPoint): the weights of the
+   * vertices of the stage-start surface at the stage-start position of the sample, in the actor's
+   * local frame.
+   *
+   * @return False if no vertex is within the support radius.
+   */
+  bool MaterialPoint(
+      Real3 const& positionStageStart,
+      DynamicArray<int>& outVertices,
+      DynamicArray<real>& outWeights) const;
+
+  /// @brief Like @ref MaterialPoint, on the surface of the state that mesh holds.
+  bool MaterialPointOnScratch(
+      Real3 const& position,
+      DynamicArray<int>& outVertices,
+      DynamicArray<real>& outWeights) const;
 
   /**
    * @param[in] vertexNodesIn Node of each vertex, or empty if vertex i is node i.
@@ -107,6 +140,19 @@ struct CRimlsCollider : NoCopy {
     return vertexNodes.empty() ? vertex : vertexNodes[vertex];
   }
 
+  /// @brief Position Σ_j w_j p_j of a material point, for the given displacements of the actor's
+  /// nodes.
+  [[nodiscard]] Real3 MaterialPointPosition(
+      ColumnVectorView<real const> displacements,
+      Span<int const> vertices,
+      Span<real const> weights) const {
+    Real3 position = {};
+    for (int k = 0; k < isize(vertices); ++k) {
+      position += weights[k] * VertexPosition(displacements, vertices[k]);
+    }
+    return position;
+  }
+
   /// @brief Position of a vertex in the actor's local frame, for the given displacements of the
   /// actor's nodes.
   [[nodiscard]] Real3 VertexPosition(ColumnVectorView<real const> displacements, int vertex) const {
@@ -116,10 +162,17 @@ struct CRimlsCollider : NoCopy {
   }
 };
 
-/// @brief Sets the RIMLS surface and its hash table to the vertices of the given state.
-template <TimeStep kTimeStep>
+/// @brief Sets the RIMLS surface and its hash table to the vertices of the current state, and the
+/// stage-start surface to those of the stage start.
 void UpdateRimlsCollider(
-    CFinalDisplacementRef<kTimeStep> const& displacementsRef,
+    CFinalDisplacementRef<TimeStep::Current> const& displacementsRef,
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsStageStartRef,
+    CRimlsCollider& outCollider);
+
+/// @brief Sets both the RIMLS surface and the stage-start surface to the vertices of the stage
+/// start.
+void UpdateRimlsColliderStageStart(
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsRef,
     CRimlsCollider& outCollider);
 
 /**
@@ -127,13 +180,18 @@ void UpdateRimlsCollider(
  * mochi_contact.cpp.
  *
  * With empty colliderFeatureIndices, it detects the contacts of the given points with the surface
- * that @ref UpdateRimlsCollider last set, and outputs every field. Otherwise, the points are
- * 1-to-1 with colliderFeatureIndices (the anchor vertices of contacts detected earlier), and it
- * outputs their positions relative to the anchors in the given collider state, with an infinite
- * distance.
+ * that @ref UpdateRimlsCollider last set, and outputs every field, with collider feature 0.
+ * Otherwise, it is the second pass over contacts detected earlier, 1-to-1 with the points: it
+ * outputs their positions relative to their material points in the given collider state, with an
+ * infinite distance.
  *
- * With non-empty frozenAnchors, 1-to-1 with the points, it detects the contacts of the points with a
- * non-negative frozen anchor only, anchored to it, whatever their distance.
+ * The material point of a point is that of its stage-start position (see
+ * CRimlsCollider::MaterialPoint), given in materialPositions, 1-to-1 with the points, or the point
+ * itself if empty, for queries at the stage start.
+ *
+ * With non-empty frozenContacts, 1-to-1 with the points, it detects the contacts of the points with
+ * a nonzero entry only, whatever their distance. With non-null outCaptured, 1-to-1 with the points,
+ * it sets the entries of the points it detects to 1.
  *
  * @param[in] colliderDisplacements Displacements of the collider in the state of the query.
  * @param[in] thickness Half thickness of a two-sided surface; zero for a one-sided one.
@@ -158,14 +216,44 @@ void QueryRimlsCollider(
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outJacColliderFromWorld,
     WideColliderJacDofs* outJacWorldFromDofsWide,
-    Span<int const> frozenAnchors = {});
+    Span<Real3 const> materialPositions = {},
+    Span<int const> frozenContacts = {},
+    Span<int> outCaptured = {});
+
+/// @brief Maps the contact samples of a colliding actor to the frame of a collider, at a time step.
+struct RimlsSampleFrame {
+  Span<Real3 const> samples;
+  TransformRT colliderFromColliding;
+
+  [[nodiscard]] Real3 operator()(int sample) const {
+    return colliderFromColliding.TransformPoint(samples[sample]);
+  }
+};
+
+/// @brief The sample positions of a colliding actor in the frame of a RIMLS collider, at
+/// TimeStep::Current or TimeStep::StageStart. Defined in mochi_contact.cpp.
+template <TimeStep kTimeStep>
+[[nodiscard]] RimlsSampleFrame
+GetRimlsSampleFrame(entt::registry const& reg, entt::entity colliding, entt::entity collider);
 
 /**
- * @brief Freezes the contacts of the given actors with RIMLS surfaces to those of the last
- * collision detection at TimeStep::Current (see CRimlsCollider::frozen). The RIMLS colliders must
- * be among the actors, with every actor that collides with them.
+ * @brief Freezes the contacts of the given actors with RIMLS surfaces (see CRimlsCollider::frozen)
+ * to those that detect() finds, a collision detection at TimeStep::Current. The RIMLS colliders
+ * must be among the actors, with every actor that collides with them.
  */
-void FreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors);
+void FreezeRimlsContacts(
+    entt::registry& reg,
+    Span<entt::entity const> actors,
+    std::function<void()> const& detect);
+
+/**
+ * @brief Re-expresses the positions of the contacts of an actor with RIMLS surfaces relative to the
+ * material points that the contacts will have in the next step, those of the surface at their
+ * current positions, so that the friction anchors that UpdateFrictionAnchors computes from them
+ * stay at the same place. Call at the end of a step, after AdvanceFrictionAnchorOffsets: it
+ * changes ContactDetectionResult::posColliding, which the step no longer uses.
+ */
+void RebaseRimlsFrictionAnchors(entt::registry& reg, entt::entity colliding);
 
 /// @brief Undoes @ref FreezeRimlsContacts.
 void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors);

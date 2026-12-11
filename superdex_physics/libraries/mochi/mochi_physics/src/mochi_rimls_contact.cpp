@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <variant>
 
 namespace mochi {
@@ -62,38 +63,112 @@ CRimlsCollider::CRimlsCollider(
       referencePositions(referencePositionsIn.begin(), referencePositionsIn.end()),
       vertexNodes(vertexNodesIn.begin(), vertexNodesIn.end()),
       twoSided(twoSidedIn),
-      positionsScratch(referencePositionsIn.begin(), referencePositionsIn.end()) {
+      positionsScratch(referencePositionsIn.begin(), referencePositionsIn.end()),
+      meshStageStart(isize(referencePositionsIn), triangles),
+      hashTableStageStart(CreateRimlsHashTable(
+          paramsIn.radius,
+          isize(referencePositionsIn),
+          spatialHashLoadFactor)),
+      positionsScratchStageStart(referencePositionsIn.begin(), referencePositionsIn.end()) {
   MOCHI_ASSERT_VERBOSE(vertexNodes.empty() || isize(vertexNodes) == isize(referencePositions));
   mesh.UpdatePositions(MakeConstSpan(positionsScratch));
+  meshStageStart.UpdatePositions(MakeConstSpan(positionsScratchStageStart));
   for (int i = 0; i < isize(positionsScratch); ++i) {
     hashTable.AddPoint(i, positionsScratch[i]);
+    hashTableStageStart.AddPoint(i, positionsScratchStageStart[i]);
   }
 }
 
-template <TimeStep kTimeStep>
-void UpdateRimlsCollider(
-    CFinalDisplacementRef<kTimeStep> const& displacementsRef,
-    CRimlsCollider& outCollider) {
-  ColumnVectorView<real const> const displacements = displacementsRef.value;
-  int const numVertices = isize(outCollider.referencePositions);
+// Weights of the vertices of a surface near a point (see rimls::RimlsMesh::MaterialPoint).
+static bool MaterialPointOn(
+    rimls::RimlsMesh const& mesh,
+    SpatialHashTable const& hashTable,
+    rimls::RimlsParams const& params,
+    Real3 const& position,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights) {
+  DynamicArray<int> candidates;
+  hashTable.IteratePointsNearPosition(
+      position, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  if (candidates.empty()) {
+    outVertices.clear();
+    outWeights.clear();
+    return false;
+  }
+  // The hash table visits bins in an order that depends on the query cell.
+  std::sort(candidates.begin(), candidates.end());
+  return mesh.MaterialPoint(position, MakeConstSpan(candidates), params, outVertices, outWeights);
+}
+
+bool CRimlsCollider::MaterialPoint(
+    Real3 const& positionStageStart,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights) const {
+  return MaterialPointOn(
+      meshStageStart, hashTableStageStart, params, positionStageStart, outVertices, outWeights);
+}
+
+bool CRimlsCollider::MaterialPointOnScratch(
+    Real3 const& position,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights) const {
+  return MaterialPointOn(mesh, hashTable, params, position, outVertices, outWeights);
+}
+
+// Sets a surface and its hash table to the vertices of the given displacements.
+static void UpdateSurface(
+    CRimlsCollider const& collider,
+    ColumnVectorView<real const> displacements,
+    rimls::RimlsMesh& outMesh,
+    SpatialHashTable& outHashTable,
+    DynamicArray<Real3>& outPositions) {
+  int const numVertices = isize(collider.referencePositions);
   MOCHI_ASSERT_VERBOSE(
-      outCollider.vertexNodes.empty() ? displacements.size() == kSpaceDim3 * numVertices
-                                      : displacements.size() % kSpaceDim3 == 0);
-  outCollider.hashTable.Reset();
+      collider.vertexNodes.empty() ? displacements.size() == kSpaceDim3 * numVertices
+                                   : displacements.size() % kSpaceDim3 == 0);
+  outHashTable.Reset();
   for (int i = 0; i < numVertices; ++i) {
-    Real3 const position = outCollider.VertexPosition(displacements, i);
-    outCollider.positionsScratch[i] = position;
-    outCollider.hashTable.AddPoint(i, position);
+    Real3 const position = collider.VertexPosition(displacements, i);
+    outPositions[i] = position;
+    outHashTable.AddPoint(i, position);
   }
-  outCollider.mesh.UpdatePositions(MakeConstSpan(outCollider.positionsScratch));
+  outMesh.UpdatePositions(MakeConstSpan(outPositions));
 }
 
-template void UpdateRimlsCollider<TimeStep::Current>(
-    CFinalDisplacementRef<TimeStep::Current> const&,
-    CRimlsCollider&);
-template void UpdateRimlsCollider<TimeStep::StageStart>(
-    CFinalDisplacementRef<TimeStep::StageStart> const&,
-    CRimlsCollider&);
+void UpdateRimlsCollider(
+    CFinalDisplacementRef<TimeStep::Current> const& displacementsRef,
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsStageStartRef,
+    CRimlsCollider& outCollider) {
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.mesh,
+      outCollider.hashTable,
+      outCollider.positionsScratch);
+  UpdateSurface(
+      outCollider,
+      displacementsStageStartRef.value,
+      outCollider.meshStageStart,
+      outCollider.hashTableStageStart,
+      outCollider.positionsScratchStageStart);
+}
+
+void UpdateRimlsColliderStageStart(
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsRef,
+    CRimlsCollider& outCollider) {
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.mesh,
+      outCollider.hashTable,
+      outCollider.positionsScratch);
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.meshStageStart,
+      outCollider.hashTableStageStart,
+      outCollider.positionsScratchStageStart);
+}
 
 void QueryRimlsCollider(
     CRimlsCollider const& collider,
@@ -114,9 +189,14 @@ void QueryRimlsCollider(
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outJacColliderFromWorld,
     WideColliderJacDofs* outJacWorldFromDofsWide,
-    Span<int const> frozenAnchors) {
+    Span<Real3 const> materialPositions,
+    Span<int const> frozenContacts,
+    Span<int> outCaptured) {
   MOCHI_PROFILE_SCOPE();
-  MOCHI_ASSERT_VERBOSE(frozenAnchors.empty() || isize(frozenAnchors) == isize(positionsInColliding));
+  int const numPoints = isize(positionsInColliding);
+  MOCHI_ASSERT_VERBOSE(materialPositions.empty() || isize(materialPositions) == numPoints);
+  MOCHI_ASSERT_VERBOSE(frozenContacts.empty() || isize(frozenContacts) == numPoints);
+  MOCHI_ASSERT_VERBOSE(outCaptured.empty() || isize(outCaptured) == numPoints);
 
   // The gradient of the RIMLS distance is close to unitary, but not exactly.
   outIsSdfGradUnitary = false;
@@ -128,9 +208,14 @@ void QueryRimlsCollider(
     (*outJacColliderFromWorld)[0] = colliderRotT;
   }
 
-  int const numPoints = isize(positionsInColliding);
+  DynamicArray<int> pointVertices;
+  DynamicArray<real> pointWeights;
+  auto materialPoint = [&](int i, Real3 const& x) {
+    return collider.MaterialPoint(
+        materialPositions.empty() ? x : materialPositions[i], pointVertices, pointWeights);
+  };
 
-  // Second pass over contacts detected earlier: positions relative to the anchor vertices in the
+  // Second pass over contacts detected earlier: positions relative to their material points in the
   // given state. The distance is not evaluated: an infinite distance cancels friction and damping.
   if (!colliderFeatureIndices.empty()) {
     MOCHI_ASSERT_VERBOSE(isize(colliderFeatureIndices) == numPoints);
@@ -139,10 +224,15 @@ void QueryRimlsCollider(
     outPosColliding.resize_noinit(numPoints);
     outSdf.resize_noinit(numPoints);
     for (int i = 0; i < numPoints; ++i) {
-      int const anchor = colliderFeatureIndices[i];
-      Real3 const anchorPosition = collider.VertexPosition(colliderDisplacements, anchor);
-      Real3 const relative =
-          colliderFromColliding.TransformPoint(positionsInColliding[i]) - anchorPosition;
+      Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
+      // The contacts had a material point when detected, from the same stage-start data.
+      bool const found = materialPoint(i, x);
+      MOCHI_ASSERT_VERBOSE(found, "A contact must have a material point.");
+      Real3 const relative = found
+          ? x -
+              collider.MaterialPointPosition(
+                  colliderDisplacements, MakeConstSpan(pointVertices), MakeConstSpan(pointWeights))
+          : Real3{};
       outPosColliding[i] = relative;
       outSdf.val[i] = kInf;
       real const norm = Norm(relative);
@@ -172,10 +262,9 @@ void QueryRimlsCollider(
     DynamicArray<NdArray<real, 3, 3>> vertexJacs;
     DynamicArray<int> rowInds;
     DynamicArray<Vec4r> rowJac;
-    bool const frozen = !frozenAnchors.empty();
+    bool const frozen = !frozenContacts.empty();
     for (int i = 0; i < numPoints; ++i) {
-      int const fixedAnchor = frozen ? frozenAnchors[i] : -1;
-      if (frozen && fixedAnchor < 0) {
+      if (frozen && frozenContacts[i] == 0) {
         continue;
       }
       Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
@@ -183,7 +272,7 @@ void QueryRimlsCollider(
       collider.hashTable.IteratePointsNearPosition(x, [&](int vertexIndex) {
         candidates.push_back(vertexIndex);
       });
-      if (candidates.empty()) {
+      if (candidates.empty() || !materialPoint(i, x)) {
         continue;
       }
       // The hash table visits bins in an order that depends on the query cell.
@@ -191,17 +280,16 @@ void QueryRimlsCollider(
 
       real distance = 0_r;
       Real3 grad;
-      int anchor = -1;
       if (!collider.mesh.EvaluateContact(
               x,
               MakeConstSpan(candidates),
               collider.params,
+              MakeConstSpan(pointVertices),
+              MakeConstSpan(pointWeights),
               distance,
               grad,
-              anchor,
               vertexIndices,
-              vertexJacs,
-              fixedAnchor)) {
+              vertexJacs)) {
         continue;
       }
 
@@ -212,10 +300,17 @@ void QueryRimlsCollider(
       if (!frozen && !(contactDistance < tolerance)) {
         continue;
       }
+      if (!outCaptured.empty()) {
+        outCaptured[i] = 1;
+      }
 
+      Real3 materialPosition = {};
+      for (int k = 0; k < isize(pointVertices); ++k) {
+        materialPosition += pointWeights[k] * vertexPositions[pointVertices[k]];
+      }
       outIndices.push_back(i);
-      outColliderFeatureIndices->push_back(anchor);
-      outPosColliding.push_back(x - vertexPositions[anchor]);
+      outColliderFeatureIndices->push_back(0);
+      outPosColliding.push_back(x - materialPosition);
       outSdf.val.push_back(contactDistance);
       outSdf.grad.push_back(side * grad);
       if (outColliderIntegrationWeights != nullptr) {
@@ -245,52 +340,70 @@ void QueryRimlsCollider(
   }
 }
 
-void FreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors) {
+void FreezeRimlsContacts(
+    entt::registry& reg,
+    Span<entt::entity const> actors,
+    std::function<void()> const& detect) {
+  // An entry for each actor that may collide with each surface, which its detection fills.
   for (entt::entity const e : actors) {
     if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
-      collider->frozen = true;
+      collider->frozen = false;
+      collider->capturing = true;
       collider->frozenContacts.clear();
+      for (entt::entity const colliding : actors) {
+        if (auto const* samples =
+                reg.try_get<CContactSamples<TimeStep::Current> const>(colliding)) {
+          DynamicArray<int> inContact;
+          inContact.resize(isize(samples->positions), 0);
+          collider->frozenContacts.push_back(
+              {.colliding = colliding, .inContact = std::move(inContact)});
+        }
+      }
     }
   }
-  for (entt::entity const colliding : actors) {
-    auto const* collisions =
-        reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::Current> const>(colliding);
-    if (!collisions) {
-      continue;
+  detect();
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->capturing = false;
+      collider->frozen = true;
     }
-    for (ActiveCollision const& collision : *collisions) {
-      auto* collider = reg.try_get<CRimlsCollider>(collision.colliderEntity);
-      if (!collider) {
+  }
+}
+
+void RebaseRimlsFrictionAnchors(entt::registry& reg, entt::entity colliding) {
+  auto rebase = [&](auto* collisions) {
+    if (!collisions) {
+      return;
+    }
+    DynamicArray<int> pointVertices;
+    DynamicArray<real> pointWeights;
+    for (ActiveCollision& collision : *collisions) {
+      auto const* collider = std::as_const(reg).try_get<CRimlsCollider const>(collision.colliderEntity);
+      ContactDetectionResult& result = collision.collisionResult;
+      if (!collider || result.keepsAnchor.empty()) {
         continue;
       }
-      MOCHI_ASSERT(
-          collider->frozen, "The RIMLS collider must be among the actors whose contacts are frozen.");
-      auto it = std::find_if(
-          collider->frozenContacts.begin(),
-          collider->frozenContacts.end(),
-          [&](CRimlsCollider::FrozenContacts const& c) { return c.colliding == colliding; });
-      if (it == collider->frozenContacts.end()) {
-        collider->frozenContacts.push_back({.colliding = colliding});
-        it = collider->frozenContacts.end() - 1;
-      }
-      ContactDetectionResult const& result = collision.collisionResult;
-      MOCHI_ASSERT_VERBOSE(
-          result.colliderFeatureIndices.size() == result.sampleIndices.size(),
-          "Expected an anchor vertex per contact.");
+      // The material point of the next step is that of the stage-start surface at the stage-start
+      // position of the sample: the surface and the positions of this step's end, which the last
+      // collision detection evaluated.
+      RimlsSampleFrame const frame =
+          GetRimlsSampleFrame<TimeStep::Current>(reg, colliding, collision.colliderEntity);
+      Span<Real3 const> const vertexPositions = collider->mesh.Positions();
       for (int k = 0; k < isize(result.sampleIndices); ++k) {
-        int const sample = result.sampleIndices[k];
-        if (sample >= isize(it->anchors)) {
-          it->anchors.resize(sample + 1, -1);
+        Real3 const x = frame(result.sampleIndices[k]);
+        if (!collider->MaterialPointOnScratch(x, pointVertices, pointWeights)) {
+          continue;
         }
-        // The contacts that the stage-start pass appends follow the detected ones, and may have the
-        // same sample with another anchor. Keep the detected contact: the stage-start pass appends
-        // the others again at each evaluation.
-        if (it->anchors[sample] < 0) {
-          it->anchors[sample] = result.colliderFeatureIndices[k];
+        Real3 materialPosition = {};
+        for (int v = 0; v < isize(pointVertices); ++v) {
+          materialPosition += pointWeights[v] * vertexPositions[pointVertices[v]];
         }
+        result.posColliding[k] = x - materialPosition;
       }
     }
-  }
+  };
+  rebase(reg.try_get<CActiveCollisions</*kIsSync*/ false, TimeStep::Current>>(colliding));
+  rebase(reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::Current>>(colliding));
 }
 
 void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors) {
@@ -318,8 +431,8 @@ static void EnableForShell(
       error,
       "IMLS colliders require a shell with ColliderType::PointCloud.");
   MOCHI_ERROR_RETURN(error);
-  // The anchor vertex of a contact is its collider feature, which the point-cloud code paths read
-  // as a collider point: they must be the mesh nodes.
+  // The vertices of the surface are the shell's nodes, whose DoFs move them: the point cloud must
+  // be nodal.
   MOCHI_ERROR_IF_NOT(
       std::holds_alternative<NodalColliderDiscretization>(
           reg.get<CColliderPointCloudDiscretization const>(e).value),
@@ -449,8 +562,10 @@ void Enable(
   MOCHI_ERROR_RETURN(error);
 
   UpdateRimlsCollider(
-      reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e), reg.get<CRimlsCollider>(e));
-  // Contacts are positioned relative to their anchor vertex, which follows the material.
+      reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e),
+      reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(e),
+      reg.get<CRimlsCollider>(e));
+  // Contacts are positioned relative to their material point, which follows the material.
   reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
 }
 } // namespace rimls_contact

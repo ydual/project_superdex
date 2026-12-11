@@ -633,8 +633,7 @@ static void BackPropagationSolveIslandAsync(
   GetSolutions(problemForward.solution, reg, descendants.actors, /*baseOffset*/ 0);
 
   // Freeze the contacts with RIMLS surfaces to those at the solution: the finite differences of the
-  // residual below must not cross a change of the anchor vertex of a contact, which moves the
-  // contact tangentially (see CRimlsCollider::frozen).
+  // residual below must not cross a change of the contacts (see CRimlsCollider::frozen).
   bool const hasRimlsColliders = std::ranges::any_of(
       descendants.actors, [&](entt::entity e) { return reg.all_of<CRimlsCollider>(e); });
   if (hasRimlsColliders) {
@@ -647,9 +646,10 @@ static void BackPropagationSolveIslandAsync(
           solver::AssembleIslandPipeline(reg, island, captureParams, problem);
         });
     solver::PostNewSolutionLocalPipeline(reg, island, problemForward.solution);
-    problemForward.InvalidateCachedData();
-    problemForward.UpdateResidual();
-    FreezeRimlsContacts(reg, descendants.actors);
+    FreezeRimlsContacts(reg, descendants.actors, [&] {
+      problemForward.InvalidateCachedData();
+      problemForward.UpdateResidual();
+    });
   }
   MOCHI_DEFER({
     if (hasRimlsColliders) {
@@ -913,6 +913,17 @@ bool mochi::ShellUsesFrictionAnchors(entt::registry const& reg, entt::entity e) 
   auto const* active = reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e);
   auto const* pending = reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e);
   return (active && !active->anchors.empty()) || (pending && !pending->anchors.empty());
+}
+
+bool mochi::UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e) {
+  auto const onRimlsCollider = [&](auto const* anchors) {
+    return anchors && std::ranges::any_of(anchors->anchors, [&](FrictionAnchor const& anchor) {
+             entt::entity const collider{anchor.collider};
+             return reg.valid(collider) && reg.all_of<CRimlsCollider>(collider);
+           });
+  };
+  return onRimlsCollider(reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e)) ||
+      onRimlsCollider(reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e));
 }
 
 namespace mochi::differentiable {

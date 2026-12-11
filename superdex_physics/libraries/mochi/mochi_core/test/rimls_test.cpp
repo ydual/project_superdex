@@ -311,6 +311,50 @@ TEST(RimlsMesh, CandidatesOutsideSupportAreIgnored) {
       grad));
 }
 
+// Material-point weights at x: a partition of unity over the support, smooth in x.
+TEST(RimlsMesh, MaterialPointWeights) {
+  DynamicArray<Real3> positions;
+  DynamicArray<Int3> tris;
+  MakeGridMesh(8, 0.15_r, positions, tris);
+  int const numVertices = static_cast<int>(positions.size());
+  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
+  mesh.UpdatePositions(MakeConstSpan(positions));
+  DynamicArray<int> const candidates = AllIndices(numVertices);
+  RimlsParams const params{.radius = 0.4_r, .sigmaR = 0.3_r, .sigmaN = 0.5_r};
+  Real3 const x = {0.05_r, 0.12_r, 0.14_r};
+
+  DynamicArray<int> vertices;
+  DynamicArray<real> weights;
+  ASSERT_TRUE(mesh.MaterialPoint(x, MakeConstSpan(candidates), params, vertices, weights));
+  ASSERT_EQ(vertices.size(), weights.size());
+  ASSERT_GT(vertices.size(), 1u);
+  EXPECT_TRUE(std::is_sorted(vertices.begin(), vertices.end()));
+  real sum = 0_r;
+  for (size_t i = 0; i < vertices.size(); ++i) {
+    EXPECT_GT(weights[i], 0_r);
+    EXPECT_LT(Norm(positions[vertices[i]] - x), params.radius);
+    sum += weights[i];
+  }
+  EXPECT_NEAR(sum, 1_r, 10 * kTol);
+
+  // The point Σ w_j p_j moves continuously with x.
+  auto point = [&](Real3 const& y) {
+    DynamicArray<int> v;
+    DynamicArray<real> w;
+    EXPECT_TRUE(mesh.MaterialPoint(y, MakeConstSpan(candidates), params, v, w));
+    Real3 q = {};
+    for (size_t i = 0; i < v.size(); ++i) {
+      q += w[i] * positions[v[i]];
+    }
+    return q;
+  };
+  Real3 const step = {kEps, 0.5_r * kEps, 0_r};
+  ExpectNear3(point(x), point(x + step), 100 * kEps, "material point");
+
+  EXPECT_FALSE(mesh.MaterialPoint(
+      Real3{0_r, 0_r, 10_r}, MakeConstSpan(candidates), params, vertices, weights));
+}
+
 TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
   DynamicArray<Real3> positions;
   DynamicArray<Int3> tris;
@@ -329,81 +373,12 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
   ASSERT_TRUE(
       mesh.Evaluate(x, MakeConstSpan(candidates), params, d, grad, &gradIndices, &vertexGrads));
 
-  real dContact = 0_r;
-  Real3 gradContact;
-  int anchor = -1;
-  DynamicArray<int> indices;
-  DynamicArray<NdArray<real, 3, 3>> jacs;
-  ASSERT_TRUE(mesh.EvaluateContact(
-      x,
-      MakeConstSpan(candidates),
-      params,
-      dContact,
-      gradContact,
-      anchor,
-      indices,
-      jacs));
-  EXPECT_EQ(d, dContact);
-  ExpectNear3(grad, gradContact, 0_r, "grad");
-  ASSERT_EQ(indices.size(), gradIndices.size());
-  ASSERT_EQ(indices.size(), jacs.size());
-
-  // -gᵀ M_j = ∂d/∂p_j, and Σ_j M_j = I.
-  NdArray<real, 3, 3> sum = {};
-  for (size_t i = 0; i < indices.size(); ++i) {
-    EXPECT_EQ(indices[i], gradIndices[i]);
-    Real3 gTM;
-    for (int c = 0; c < 3; ++c) {
-      gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
-    }
-    ExpectNear3(vertexGrads[i], gTM, 1e-4_r, "normal part");
-    sum += jacs[i];
-  }
-  for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) {
-      EXPECT_NEAR(sum[r][c], r == c ? 1_r : 0_r, 1e-4_r);
-    }
-  }
-
-  // The anchor is a vertex in the support that the contact depends on.
-  ASSERT_GE(anchor, 0);
-  EXPECT_LT(Norm(positions[anchor] - x), params.radius);
-  EXPECT_TRUE(std::binary_search(indices.begin(), indices.end(), anchor));
-
-  // Tangentially, only the anchor moves the material point.
-  Real3 const gHat = Normalize(grad);
-  Real3 const t = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
-  for (size_t i = 0; i < indices.size(); ++i) {
-    Real3 tTM;
-    for (int c = 0; c < 3; ++c) {
-      tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
-    }
-    ExpectNear3(indices[i] == anchor ? t : Real3{}, tTM, 1e-4_r, "tangential part");
-  }
-}
-
-// A fixed anchor, in or outside the support, only moves the tangential part of the Jacobians.
-TEST(RimlsMesh, ContactJacobiansWithFixedAnchor) {
-  DynamicArray<Real3> positions;
-  DynamicArray<Int3> tris;
-  MakeGridMesh(8, 0.15_r, positions, tris);
-  int const numVertices = static_cast<int>(positions.size());
-  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
-  mesh.UpdatePositions(MakeConstSpan(positions));
-  DynamicArray<int> const candidates = AllIndices(numVertices);
-  RimlsParams const params{.radius = 0.4_r, .sigmaR = 0.3_r, .sigmaN = 0.5_r};
-  Real3 const x = {0.05_r, 0.12_r, 0.14_r};
-
-  real d = 0_r;
-  Real3 grad;
-  int freeAnchor = -1;
-  DynamicArray<int> freeIndices;
-  DynamicArray<NdArray<real, 3, 3>> freeJacs;
-  ASSERT_TRUE(mesh.EvaluateContact(
-      x, MakeConstSpan(candidates), params, d, grad, freeAnchor, freeIndices, freeJacs));
-
-  // Another vertex in the support, and the vertex farthest from x, outside it.
-  int const inSupport = freeIndices[0] == freeAnchor ? freeIndices[1] : freeIndices[0];
+  // Material points: the weights at a nearby point, in the support, and one with a vertex outside
+  // the support.
+  DynamicArray<int> nearVertices;
+  DynamicArray<real> nearWeights;
+  ASSERT_TRUE(mesh.MaterialPoint(
+      x + Real3{0.03_r, -0.02_r, 0_r}, MakeConstSpan(candidates), params, nearVertices, nearWeights));
   int outside = 0;
   for (int v = 0; v < numVertices; ++v) {
     if (Norm(positions[v] - x) > Norm(positions[outside] - x)) {
@@ -411,42 +386,52 @@ TEST(RimlsMesh, ContactJacobiansWithFixedAnchor) {
     }
   }
   ASSERT_GT(Norm(positions[outside] - x), params.radius);
+  int const inside = gradIndices[gradIndices.size() / 2];
+  DynamicArray<int> twoVertices = {std::min(inside, outside), std::max(inside, outside)};
+  DynamicArray<real> twoWeights = {0.25_r, 0.75_r};
 
   Real3 const gHat = Normalize(grad);
   Real3 const t = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
-  for (int const fixed : {inSupport, outside}) {
-    real dFixed = 0_r;
-    Real3 gradFixed;
-    int anchor = -1;
+  for (auto const& [pointVertices, pointWeights] :
+       {std::pair{&nearVertices, &nearWeights}, std::pair{&twoVertices, &twoWeights}}) {
+    real dContact = 0_r;
+    Real3 gradContact;
     DynamicArray<int> indices;
     DynamicArray<NdArray<real, 3, 3>> jacs;
     ASSERT_TRUE(mesh.EvaluateContact(
-        x, MakeConstSpan(candidates), params, dFixed, gradFixed, anchor, indices, jacs, fixed));
-    EXPECT_EQ(anchor, fixed);
-    EXPECT_EQ(d, dFixed);
-    EXPECT_TRUE(std::is_sorted(indices.begin(), indices.end()));
-    EXPECT_EQ(indices.size(), freeIndices.size() + (fixed == outside ? 1 : 0));
+        x,
+        MakeConstSpan(candidates),
+        params,
+        MakeConstSpan(*pointVertices),
+        MakeConstSpan(*pointWeights),
+        dContact,
+        gradContact,
+        indices,
+        jacs));
+    EXPECT_EQ(d, dContact);
+    ExpectNear3(grad, gradContact, 0_r, "grad");
     ASSERT_EQ(indices.size(), jacs.size());
+    EXPECT_TRUE(std::is_sorted(indices.begin(), indices.end()));
+    EXPECT_TRUE(std::adjacent_find(indices.begin(), indices.end()) == indices.end());
+
+    // -gᵀ M_j = ∂d/∂p_j, tᵀ M_j = w_j t for a tangent t, and Σ_j M_j = I.
     NdArray<real, 3, 3> sum = {};
     for (size_t i = 0; i < indices.size(); ++i) {
-      // The normal part is unchanged: -gᵀ M_j is the same as without a fixed anchor.
-      auto const free = std::lower_bound(freeIndices.begin(), freeIndices.end(), indices[i]);
-      Real3 expectedGTM;
-      if (free != freeIndices.end() && *free == indices[i]) {
-        auto const& freeJac = freeJacs[free - freeIndices.begin()];
-        for (int c = 0; c < 3; ++c) {
-          expectedGTM[c] = -(grad[0] * freeJac[0][c] + grad[1] * freeJac[1][c] +
-                             grad[2] * freeJac[2][c]);
-        }
-      }
+      auto const inGrad = std::lower_bound(gradIndices.begin(), gradIndices.end(), indices[i]);
+      bool const hasGrad = inGrad != gradIndices.end() && *inGrad == indices[i];
+      auto const inPoint =
+          std::lower_bound(pointVertices->begin(), pointVertices->end(), indices[i]);
+      bool const hasWeight = inPoint != pointVertices->end() && *inPoint == indices[i];
+      EXPECT_TRUE(hasGrad || hasWeight);
       Real3 gTM, tTM;
       for (int c = 0; c < 3; ++c) {
         gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
         tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
       }
-      ExpectNear3(expectedGTM, gTM, 1e-4_r, "normal part");
-      // Tangentially, only the fixed anchor moves the material point.
-      ExpectNear3(indices[i] == fixed ? t : Real3{}, tTM, 1e-4_r, "tangential part");
+      ExpectNear3(
+          hasGrad ? vertexGrads[inGrad - gradIndices.begin()] : Real3{}, gTM, 1e-4_r, "normal");
+      real const w = hasWeight ? (*pointWeights)[inPoint - pointVertices->begin()] : 0_r;
+      ExpectNear3(w * t, tTM, 1e-4_r, "tangential");
       sum += jacs[i];
     }
     for (int r = 0; r < 3; ++r) {

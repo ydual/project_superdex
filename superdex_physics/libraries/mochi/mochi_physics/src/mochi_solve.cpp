@@ -32,6 +32,7 @@
 #include "mochi_joint_friction.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_rom_jacobian.h"
 #include "mochi_scene_profiler.h"
@@ -1084,6 +1085,7 @@ static void PostLastStageLocalPipeline(
   if (AllowsElastoPlasticFriction(reg.ctx<CSimulationParams const>())) {
     ParallelForEach("UpdateFrictionAnchors", descendants.actors, 1, [&](entt::entity e) {
       ecs::TryInvokeOnEntity(&AdvanceFrictionAnchorOffsets, reg, e);
+      RebaseRimlsFrictionAnchors(reg, e);
       ecs::TryInvokeOnEntity(&UpdateFrictionAnchors, reg, e);
     });
   }

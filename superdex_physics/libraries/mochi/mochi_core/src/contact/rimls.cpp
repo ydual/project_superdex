@@ -277,73 +277,86 @@ bool RimlsMesh::Evaluate(
       outGradX,
       outVertexIndices,
       outVertexGrads,
+      nullptr,
       nullptr);
+}
+
+bool RimlsMesh::MaterialPoint(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights) const {
+  outVertices.clear();
+  outWeights.clear();
+  real distance = 0_r;
+  Real3 grad;
+  DynamicArray<int> support;
+  DynamicArray<real> weights;
+  if (!EvaluateImpl(x, candidates, params, distance, grad, nullptr, nullptr, &support, &weights)) {
+    return false;
+  }
+  DynamicArray<int> order(support.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) { return support[a] < support[b]; });
+  for (int const o : order) {
+    if (weights[o] > 0_r) {
+      outVertices.push_back(support[o]);
+      outWeights.push_back(weights[o]);
+    }
+  }
+  return !outVertices.empty();
 }
 
 bool RimlsMesh::EvaluateContact(
     Real3 const& x,
     Span<int const> candidates,
     RimlsParams const& params,
+    Span<int const> pointVertices,
+    Span<real const> pointWeights,
     real& outDistance,
     Real3& outGradX,
-    int& outAnchorVertex,
     DynamicArray<int>& outVertexIndices,
-    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
-    int fixedAnchorVertex) const {
-  MOCHI_ASSERT(fixedAnchorVertex < NumVertices(), "Invalid fixed anchor vertex.");
-  outAnchorVertex = -1;
+    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const {
+  MOCHI_ASSERT(
+      pointVertices.size() == pointWeights.size() && !pointVertices.empty(),
+      "The material point needs vertices and their weights.");
+  MOCHI_ASSERT_VERBOSE(std::is_sorted(pointVertices.begin(), pointVertices.end()));
+  outVertexIndices.clear();
   outVertexJacs.clear();
+  DynamicArray<int> gradIndices;
   DynamicArray<Real3> vertexGrads;
   bool const found = EvaluateImpl(
-      x,
-      candidates,
-      params,
-      outDistance,
-      outGradX,
-      &outVertexIndices,
-      &vertexGrads,
-      &outAnchorVertex);
+      x, candidates, params, outDistance, outGradX, &gradIndices, &vertexGrads, nullptr, nullptr);
   D3 const g = ToD(outGradX);
   double const gNorm = Norm(g);
   if (!found || !(gNorm > 0.0)) {
-    outVertexIndices.clear();
-    outAnchorVertex = -1;
     return false;
   }
   D3 const gHat = g / gNorm;
 
-  // Normal part: -ĝ (∂d/∂p_j)ᵀ / |g|
-  outVertexJacs.resize(outVertexIndices.size());
-  for (size_t i = 0; i < outVertexIndices.size(); ++i) {
-    D3 const row = ToD(vertexGrads[i]) / gNorm;
+  // Merge the sorted vertices of the distance and of the material point.
+  size_t a = 0;
+  size_t b = 0;
+  while (a < gradIndices.size() || b < pointVertices.size()) {
+    bool const takeA = a < gradIndices.size() &&
+        (b == pointVertices.size() || gradIndices[a] <= pointVertices[b]);
+    bool const takeB = b < pointVertices.size() &&
+        (a == gradIndices.size() || pointVertices[b] <= gradIndices[a]);
+    MOCHI_ASSERT_VERBOSE(!takeB || (pointVertices[b] >= 0 && pointVertices[b] < NumVertices()));
+    // Normal part -ĝ (∂d/∂p_j)ᵀ / |g|, and tangential part w_j (I - ĝ ĝᵀ).
+    D3 const row = takeA ? ToD(vertexGrads[a]) / gNorm : D3{};
+    double const w = takeB ? double(pointWeights[b]) : 0.0;
+    NdArray<real, 3, 3> jac;
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
-        outVertexJacs[i][r][c] = real(-gHat[r] * row[c]);
+        jac[r][c] = real(-gHat[r] * row[c] + w * ((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]));
       }
     }
-  }
-
-  // Tangential part (I - ĝ ĝᵀ), on the anchor vertex. outVertexIndices is sorted, and holds the
-  // anchor with the largest weight, which is in the support. A fixed anchor may be outside it: it
-  // is then inserted, with no normal part.
-  if (fixedAnchorVertex >= 0) {
-    outAnchorVertex = fixedAnchorVertex;
-  }
-  auto it = std::lower_bound(outVertexIndices.begin(), outVertexIndices.end(), outAnchorVertex);
-  if (it == outVertexIndices.end() || *it != outAnchorVertex) {
-    MOCHI_ASSERT(fixedAnchorVertex >= 0, "The anchor must be in the support.");
-    auto const index = it - outVertexIndices.begin();
-    outVertexIndices.push_back(outAnchorVertex);
-    std::rotate(outVertexIndices.begin() + index, outVertexIndices.end() - 1, outVertexIndices.end());
-    outVertexJacs.push_back(NdArray<real, 3, 3>{});
-    std::rotate(outVertexJacs.begin() + index, outVertexJacs.end() - 1, outVertexJacs.end());
-    it = outVertexIndices.begin() + index;
-  }
-  auto& anchorJac = outVertexJacs[it - outVertexIndices.begin()];
-  for (int r = 0; r < 3; ++r) {
-    for (int c = 0; c < 3; ++c) {
-      anchorJac[r][c] += real((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]);
-    }
+    outVertexIndices.push_back(takeA ? gradIndices[a] : pointVertices[b]);
+    outVertexJacs.push_back(jac);
+    a += takeA ? 1 : 0;
+    b += takeB ? 1 : 0;
   }
   return true;
 }
@@ -356,7 +369,8 @@ bool RimlsMesh::EvaluateImpl(
     Real3& outGradX,
     DynamicArray<int>* outVertexIndices,
     DynamicArray<Real3>* outVertexGrads,
-    int* outAnchorVertex) const {
+    DynamicArray<int>* outSupport,
+    DynamicArray<real>* outSupportWeights) const {
   MOCHI_ASSERT(
       (outVertexIndices == nullptr) == (outVertexGrads == nullptr),
       "Request both vertex indices and gradients, or neither.");
@@ -384,7 +398,7 @@ bool RimlsMesh::EvaluateImpl(
   size_t const numPoints = supportIndices.size();
   DynamicArray<Real3> gradCenters(wantVertexGrads ? numPoints : 0);
   DynamicArray<Real3> gradNormals(wantVertexGrads ? numPoints : 0);
-  DynamicArray<real> weights(outAnchorVertex ? numPoints : 0);
+  DynamicArray<real> weights(outSupportWeights ? numPoints : 0);
   if (!EvaluateRimls(
           x,
           MakeConstSpan(centers),
@@ -397,16 +411,9 @@ bool RimlsMesh::EvaluateImpl(
           MakeSpan(weights))) {
     return false;
   }
-  if (outAnchorVertex) {
-    // Ties go to the lowest vertex index, so the anchor doesn't depend on the candidate order.
-    size_t best = 0;
-    for (size_t p = 1; p < numPoints; ++p) {
-      if (weights[p] > weights[best] ||
-          (weights[p] == weights[best] && supportIndices[p] < supportIndices[best])) {
-        best = p;
-      }
-    }
-    *outAnchorVertex = supportIndices[best];
+  if (outSupportWeights) {
+    *outSupport = supportIndices;
+    *outSupportWeights = weights;
   }
   if (!wantVertexGrads) {
     return true;

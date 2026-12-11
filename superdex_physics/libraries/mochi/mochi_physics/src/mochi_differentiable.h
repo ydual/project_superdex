@@ -321,6 +321,11 @@ bool ShellUsesRecentering(entt::registry const& reg, entt::entity e);
 // back-propagation does not support for shells yet.
 bool ShellUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
 
+// Whether an actor has elasto-plastic friction anchors on IMLS colliders, which back-propagation
+// does not support: their contact positions are rebased at the end of each step (see
+// RebaseRimlsFrictionAnchors).
+bool UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e);
+
 // [Differentiability] System to project a shell's derived-state gradient to its state gradient.
 // The derived state Δx_k = q_k - q_{k-1} has ∂Δx_k/∂q_k = I.
 MOCHI_FORCE_INLINE void ProjectShellDerivedStateGradient(

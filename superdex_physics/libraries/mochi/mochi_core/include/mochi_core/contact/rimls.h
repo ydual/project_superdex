@@ -156,27 +156,46 @@ class RimlsMesh {
       DynamicArray<Real3>* outVertexGrads = nullptr) const;
 
   /**
+   * @brief The material point of the surface near x: the normalized robust weights w_j of the
+   * vertices in the support of x (see EvaluateRimls). The point Σ_j w_j p_j blends the vertices
+   * that the distance at x depends on most, and moves smoothly with x and the vertices, unlike the
+   * nearest vertex.
+   *
+   * @param[out] outVertices Vertices with a nonzero weight, sorted.
+   * @param[out] outWeights Their weights, 1-to-1, which sum to one.
+   *
+   * @return False if no candidate is within the support radius of x.
+   */
+  bool MaterialPoint(
+      Real3 const& x,
+      Span<int const> candidates,
+      RimlsParams const& params,
+      DynamicArray<int>& outVertices,
+      DynamicArray<real>& outWeights) const;
+
+  /**
    * @brief Evaluates the contact fields of a query point against the surface, in the form that
    * the contact pipeline uses for deformable colliders: a material point of the collider that the
-   * contact is anchored to, and the Jacobian of its position with respect to the vertex positions.
+   * contact is attached to, and the Jacobian of its position with respect to the vertex positions.
    *
-   * The material point is the anchor vertex: the vertex in the support with the largest robust
-   * weight. The Jacobian of the material point with respect to vertex j is the 3x3 matrix
+   * The material point is q = Σ_j w_j p_j for given weights w_j, for example those of
+   * @ref MaterialPoint at a reference state, held fixed. The Jacobian of the material point with
+   * respect to vertex j is the 3x3 matrix
    *
-   *   M_j = δ_ja (I - ĝ ĝᵀ) - ĝ (∂d/∂p_j)ᵀ / |g|,   g = ∂d/∂x,  ĝ = g / |g|,
+   *   M_j = w_j (I - ĝ ĝᵀ) - ĝ (∂d/∂p_j)ᵀ / |g|,   g = ∂d/∂x,  ĝ = g / |g|.
    *
-   * where a is the anchor vertex. Tangentially the material point moves with the anchor vertex,
-   * which defines the slip that friction acts on. Along the normal it reproduces the exact gradient
-   * of the distance: for vertex displacements δp_j, the distance changes by
-   * -g · Σ_j M_j δp_j = Σ_j ∂d/∂p_j · δp_j. The matrices sum to the identity, so a rigid
-   * translation of the mesh moves the material point with it.
+   * Tangentially the material point moves with the blend of the vertices, which defines the slip
+   * that friction acts on. Along the normal it reproduces the exact gradient of the distance: for
+   * vertex displacements δp_j, the distance changes by -g · Σ_j M_j δp_j = Σ_j ∂d/∂p_j · δp_j.
+   * The matrices sum to the identity, so a rigid translation of the mesh moves the material point
+   * with it.
    *
-   * @param[out] outAnchorVertex The anchor vertex a.
-   * @param[out] outVertexIndices Vertices the contact depends on, sorted and unique.
+   * @param[in] pointVertices Vertices of the material point, sorted and unique. They need not be
+   * in the support of x.
+   * @param[in] pointWeights Their weights, 1-to-1, which sum to one.
+   * @param[out] outVertexIndices Vertices the contact depends on, sorted and unique: those of the
+   * distance and of the material point.
    * @param[out] outVertexJacs M_j of each vertex in outVertexIndices, 1-to-1, row-major.
-   * @param[in] fixedAnchorVertex If non-negative, the anchor vertex to use instead of the vertex
-   * with the largest weight, for example the anchor of the contact in a reference state. It is
-   * added to outVertexIndices if it is outside the support.
    *
    * @return False if no candidate is within the support radius of x, or the gradient vanishes.
    */
@@ -184,16 +203,16 @@ class RimlsMesh {
       Real3 const& x,
       Span<int const> candidates,
       RimlsParams const& params,
+      Span<int const> pointVertices,
+      Span<real const> pointWeights,
       real& outDistance,
       Real3& outGradX,
-      int& outAnchorVertex,
       DynamicArray<int>& outVertexIndices,
-      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
-      int fixedAnchorVertex = -1) const;
+      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const;
 
  private:
-  // Evaluates the distance and gradients; optionally returns the vertex in the support with the
-  // largest robust weight.
+  // Evaluates the distance and gradients; optionally returns the vertices in the support and their
+  // normalized robust weights, 1-to-1.
   bool EvaluateImpl(
       Real3 const& x,
       Span<int const> candidates,
@@ -202,7 +221,8 @@ class RimlsMesh {
       Real3& outGradX,
       DynamicArray<int>* outVertexIndices,
       DynamicArray<Real3>* outVertexGrads,
-      int* outAnchorVertex) const;
+      DynamicArray<int>* outSupport,
+      DynamicArray<real>* outSupportWeights) const;
 
   DynamicArray<Int3> _triangles;
   // Incident triangles of each vertex, in CSR format.

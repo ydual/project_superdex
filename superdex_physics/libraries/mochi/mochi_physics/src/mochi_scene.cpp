@@ -1580,6 +1580,12 @@ void SceneImpl::BackPropagate(Error& error) {
         "ContactParams::preferElastoPlasticFriction = false on the shell.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
+        UsesRimlsFrictionAnchors(_registry, e),
+        error,
+        "Back-propagation through elasto-plastic friction with IMLS colliders is not supported. "
+        "Set ContactParams::preferElastoPlasticFriction = false on the actor.");
+    MOCHI_ERROR_RETURN(error);
+    MOCHI_ERROR_IF(
         _registry.all_of<TagShellActor>(e) && ShellUsesRecentering(_registry, e),
         error,
         "Back-propagation through the recentering of shells is not supported. Set "
