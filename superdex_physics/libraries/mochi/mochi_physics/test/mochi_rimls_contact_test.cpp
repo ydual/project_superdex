@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 
 using namespace mochi;
@@ -89,6 +90,113 @@ class MochiRimlsShellContactScene : public test::MochiSceneTestBase {
   void TearDown() override {
     _scene->DestroyActor(_bottomActor);
     _scene->DestroyActor(_topActor);
+    test::MochiSceneTestBase::TearDown();
+  }
+};
+
+// A small shell patch resting on a larger shell. Gravity is tilted about the y axis instead of the
+// shells, so the patch slides along +x if friction cannot hold it. Both shells have IMLS
+// colliders. The bottom shell is pinned at every node by default, so it stays flat and the patch
+// moves like a block on a slope, or only along its boundary, so it sags under the patch.
+class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
+ protected:
+  Actor* _bottomActor = nullptr;
+  Actor* _topActor = nullptr;
+
+ public:
+  static constexpr real kScale = 1_r;
+  static constexpr int kN = MOCHI_DEBUG ? 8 : 16;
+  static constexpr real kEdge = kScale / kN;
+  static constexpr real kGravityMagnitude = 10_r;
+  static constexpr real kBcEps = 1e-3_r;
+  static constexpr real kContactRadius = 0.5_r * kEdge;
+  static constexpr real kContactPenalty = 1e7_r;
+  static constexpr real kImlsRadius = 2.5_r * kEdge;
+  // The patch starts uphill, close to its resting height.
+  static constexpr real kTopStartX = -0.2_r * kScale;
+  static constexpr real kTimeStep = 0.005_r;
+
+  ShellActorParams MakeShellParams(int n, real coulombFrictionCoefficient) {
+    auto&& [coordinates, connectivity] =
+        UniformSquareTriangularMeshData(Int2{n, n}, Real2{n * kEdge, n * kEdge});
+    ShellActorParams params;
+    params.shape = _scene->GetContext()->CreateTriMeshShape(
+        Flatten(MakeSpan(coordinates)),
+        Flatten(MakeSpan(connectivity)),
+        ErrorAssert{});
+    params.pointCloudCollider.radius = kContactRadius;
+    params.pointCloudCollider.selfContact = false;
+    params.contact.penaltyCoefficient = kContactPenalty;
+    params.contact.coulombFrictionCoefficient = coulombFrictionCoefficient;
+    return params;
+  }
+
+  void CreateActors(
+      real slopeTangent, real coulombFrictionCoefficient, bool pinBottomInterior = true) {
+    real const cosSlope = 1_r / Sqrt(1_r + slopeTangent * slopeTangent);
+    _scene->SetGravity(
+        Real3{kGravityMagnitude * slopeTangent * cosSlope, 0_r, -kGravityMagnitude * cosSlope});
+
+    _bottomActor = CreateShellActor(
+        _scene, MakeShellParams(kN, coulombFrictionCoefficient), ErrorAssert{});
+    ConstrainNodesByPosition(
+        _bottomActor,
+        [pinBottomInterior](int, Real3 const& x) -> bool {
+          return pinBottomInterior || (Abs(x[0]) > 0.5_r * kScale - kBcEps) ||
+              (Abs(x[1]) > 0.5_r * kScale - kBcEps);
+        },
+        ErrorAssert{});
+
+    ShellActorParams topParams = MakeShellParams(kN / 2, coulombFrictionCoefficient);
+    topParams.worldFromLocal.SetTranslation(Real3{kTopStartX, 0_r, kContactRadius});
+    _topActor = CreateShellActor(_scene, topParams, ErrorAssert{});
+
+    ImlsColliderParams const imlsParams{.radius = kImlsRadius};
+    EnableImlsCollider(_bottomActor, imlsParams, ErrorAssert{});
+    EnableImlsCollider(_topActor, imlsParams, ErrorAssert{});
+  }
+
+  // Average position of the patch's nodes.
+  Real3 TopCentroid() const {
+    DynamicArray<Real3> const nodes = test::GetWorldNodePositions(*_topActor, kSpaceDim3);
+    Real3 centroid{};
+    for (Real3 const& node : nodes) {
+      centroid += node;
+    }
+    return centroid * (1_r / (real)isize(nodes));
+  }
+
+  // Steps the scene, and returns how far the patch travelled downhill.
+  real Slide(real slopeTangent, real coulombFrictionCoefficient, real duration) {
+    CreateActors(slopeTangent, coulombFrictionCoefficient);
+    int const numSteps = (int)std::lround(duration / kTimeStep);
+    for (int i = 0; i < numSteps; ++i) {
+      _scene->Step(kTimeStep);
+    }
+    Real3 const centroid = TopCentroid();
+    EXPECT_TRUE(IsFinite(centroid[0]) && IsFinite(centroid[1]) && IsFinite(centroid[2]));
+    // The patch stays on the bottom shell, and doesn't move across the slope.
+    EXPECT_GT(centroid[2], 0_r);
+    EXPECT_LT(centroid[2], 2_r * kContactRadius);
+    EXPECT_LT(Abs(centroid[1]), 0.1_r * kContactRadius);
+    return centroid[0] - kTopStartX;
+  }
+
+  // Distance travelled from rest by a block on a slope under Coulomb friction.
+  static real ExpectedSlide(real slopeTangent, real coulombFrictionCoefficient, real duration) {
+    real const cosSlope = 1_r / Sqrt(1_r + slopeTangent * slopeTangent);
+    real const acceleration =
+        kGravityMagnitude * cosSlope * Max(slopeTangent - coulombFrictionCoefficient, 0_r);
+    return 0.5_r * acceleration * duration * duration;
+  }
+
+  void TearDown() override {
+    if (_bottomActor) {
+      _scene->DestroyActor(_bottomActor);
+    }
+    if (_topActor) {
+      _scene->DestroyActor(_topActor);
+    }
     test::MochiSceneTestBase::TearDown();
   }
 };
@@ -165,4 +273,31 @@ TEST_F(MochiRimlsShellContactScene, TopShellRestsOnBottomShell) {
   for (int axis = 0; axis < kSpaceDim3; ++axis) {
     EXPECT_NEAR(bottomForce[axis] + topForce[axis], 0_r, 1e-3_r * forceScale) << "axis " << axis;
   }
+}
+
+TEST_F(MochiRimlsShellFrictionScene, PatchHoldsBelowFrictionAngle) {
+  constexpr real kSlopeTangent = 0.25_r;
+  constexpr real kFriction = 0.5_r;
+  constexpr real kDuration = 0.3_r;
+  real const slide = Slide(kSlopeTangent, kFriction, kDuration);
+  // Friction against a deformable collider is velocity-regularized, so the patch creeps instead
+  // of sticking: far less than without friction.
+  EXPECT_LT(Abs(slide), 0.05_r * ExpectedSlide(kSlopeTangent, 0_r, kDuration));
+}
+
+TEST_F(MochiRimlsShellFrictionScene, PatchSlidesAboveFrictionAngle) {
+  constexpr real kSlopeTangent = 1_r;
+  constexpr real kFriction = 0.5_r;
+  constexpr real kDuration = 0.3_r;
+  real const slide = Slide(kSlopeTangent, kFriction, kDuration);
+  real const expected = ExpectedSlide(kSlopeTangent, kFriction, kDuration);
+  EXPECT_NEAR(slide, expected, 0.1_r * expected);
+}
+
+TEST_F(MochiRimlsShellFrictionScene, PatchSlidesFreelyWithoutFriction) {
+  constexpr real kSlopeTangent = 1_r;
+  constexpr real kDuration = 0.3_r;
+  real const slide = Slide(kSlopeTangent, 0_r, kDuration);
+  real const expected = ExpectedSlide(kSlopeTangent, 0_r, kDuration);
+  EXPECT_NEAR(slide, expected, 0.1_r * expected);
 }
