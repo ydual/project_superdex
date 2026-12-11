@@ -238,6 +238,7 @@ void QueryRimlsCollider(
 namespace rimls_contact {
 void InitializeOnce(entt::registry& reg) {
   ecs::RegisterComponent<CRimlsCollider>(reg);
+  ecs::RegisterComponent<TagDeformableFrictionAnchors>(reg);
 }
 
 void Enable(
@@ -288,6 +289,8 @@ void Enable(
       mesh.GetElementConnectivity(),
       pointCloudParams.spatialHashLoadFactor);
   UpdateRimlsCollider(reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e), collider);
+  // Contacts are positioned relative to their anchor vertex, which follows the material.
+  reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
 }
 } // namespace rimls_contact
 

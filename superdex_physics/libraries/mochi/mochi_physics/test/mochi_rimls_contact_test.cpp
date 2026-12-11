@@ -116,7 +116,8 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
   static constexpr real kTopStartX = -0.2_r * kScale;
   static constexpr real kTimeStep = 0.005_r;
 
-  ShellActorParams MakeShellParams(int n, real coulombFrictionCoefficient) {
+  ShellActorParams MakeShellParams(
+      int n, real coulombFrictionCoefficient, bool preferElastoPlasticFriction) {
     auto&& [coordinates, connectivity] =
         UniformSquareTriangularMeshData(Int2{n, n}, Real2{n * kEdge, n * kEdge});
     ShellActorParams params;
@@ -128,17 +129,23 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
     params.pointCloudCollider.selfContact = false;
     params.contact.penaltyCoefficient = kContactPenalty;
     params.contact.coulombFrictionCoefficient = coulombFrictionCoefficient;
+    params.contact.preferElastoPlasticFriction = preferElastoPlasticFriction;
     return params;
   }
 
   void CreateActors(
-      real slopeTangent, real coulombFrictionCoefficient, bool pinBottomInterior = true) {
+      real slopeTangent,
+      real coulombFrictionCoefficient,
+      bool pinBottomInterior = true,
+      bool preferElastoPlasticFriction = true) {
     real const cosSlope = 1_r / Sqrt(1_r + slopeTangent * slopeTangent);
     _scene->SetGravity(
         Real3{kGravityMagnitude * slopeTangent * cosSlope, 0_r, -kGravityMagnitude * cosSlope});
 
     _bottomActor = CreateShellActor(
-        _scene, MakeShellParams(kN, coulombFrictionCoefficient), ErrorAssert{});
+        _scene,
+        MakeShellParams(kN, coulombFrictionCoefficient, preferElastoPlasticFriction),
+        ErrorAssert{});
     ConstrainNodesByPosition(
         _bottomActor,
         [pinBottomInterior](int, Real3 const& x) -> bool {
@@ -147,7 +154,8 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
         },
         ErrorAssert{});
 
-    ShellActorParams topParams = MakeShellParams(kN / 2, coulombFrictionCoefficient);
+    ShellActorParams topParams =
+        MakeShellParams(kN / 2, coulombFrictionCoefficient, preferElastoPlasticFriction);
     topParams.worldFromLocal.SetTranslation(Real3{kTopStartX, 0_r, kContactRadius});
     _topActor = CreateShellActor(_scene, topParams, ErrorAssert{});
 
@@ -167,8 +175,16 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
   }
 
   // Steps the scene, and returns how far the patch travelled downhill.
-  real Slide(real slopeTangent, real coulombFrictionCoefficient, real duration) {
-    CreateActors(slopeTangent, coulombFrictionCoefficient);
+  real Slide(
+      real slopeTangent,
+      real coulombFrictionCoefficient,
+      real duration,
+      bool preferElastoPlasticFriction = true) {
+    CreateActors(
+        slopeTangent,
+        coulombFrictionCoefficient,
+        /*pinBottomInterior*/ true,
+        preferElastoPlasticFriction);
     int const numSteps = (int)std::lround(duration / kTimeStep);
     for (int i = 0; i < numSteps; ++i) {
       _scene->Step(kTimeStep);
@@ -280,9 +296,20 @@ TEST_F(MochiRimlsShellFrictionScene, PatchHoldsBelowFrictionAngle) {
   constexpr real kFriction = 0.5_r;
   constexpr real kDuration = 0.3_r;
   real const slide = Slide(kSlopeTangent, kFriction, kDuration);
-  // Friction against a deformable collider is velocity-regularized, so the patch creeps instead
-  // of sticking: far less than without friction.
+  // Elasto-plastic friction holds the patch instead of letting it creep: it only moves while the
+  // contact settles in the first steps, by a few presliding displacements.
+  EXPECT_LT(Abs(slide), 5_r * ContactParams{}.preslidingDisplacement);
+}
+
+TEST_F(MochiRimlsShellFrictionScene, PatchCreepsWithVelocityRegularizedFriction) {
+  constexpr real kSlopeTangent = 0.25_r;
+  constexpr real kFriction = 0.5_r;
+  constexpr real kDuration = 0.3_r;
+  real const slide =
+      Slide(kSlopeTangent, kFriction, kDuration, /*preferElastoPlasticFriction*/ false);
+  // Far less than without friction, but more than the presliding displacement.
   EXPECT_LT(Abs(slide), 0.05_r * ExpectedSlide(kSlopeTangent, 0_r, kDuration));
+  EXPECT_GT(Abs(slide), 5_r * ContactParams{}.preslidingDisplacement);
 }
 
 TEST_F(MochiRimlsShellFrictionScene, PatchSlidesAboveFrictionAngle) {

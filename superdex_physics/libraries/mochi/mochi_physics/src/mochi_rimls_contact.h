@@ -39,7 +39,8 @@ namespace mochi {
  * |d| - thickness, where d is the RIMLS distance and the thickness is the point-cloud radius: the
  * shell is two-sided. The contact is anchored to a vertex of the shell (its collider feature),
  * which moves the contact tangentially, while the normal coupling to the shell's DoFs is the exact
- * gradient of the distance (see rimls::RimlsMesh::EvaluateContact).
+ * gradient of the distance (see rimls::RimlsMesh::EvaluateContact). Contact positions are relative
+ * to that vertex, so the contacts keep friction anchors (see TagDeformableFrictionAnchors).
  *
  * @note mesh and hashTable are scratch state, overwritten with the vertices of the state being
  * evaluated (see UpdateRimlsCollider), like CSpatialHashTable.

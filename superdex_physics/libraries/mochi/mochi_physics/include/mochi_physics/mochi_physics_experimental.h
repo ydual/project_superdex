@@ -643,7 +643,10 @@ struct ImlsColliderParams {
  * The surface is the robust implicit moving least squares (RIMLS) surface of Du et al., "Robust and
  * Artefact-Free Deformable Contact with Smooth Surface Representations" (2024). The shell is
  * two-sided, with the point-cloud radius as its half thickness. The contact response (penalty,
- * friction and damping) is the same as for other colliders.
+ * friction and damping) is the same as for other colliders. Unlike other deformable colliders,
+ * contacts with the surface can use elasto-plastic friction (see
+ * ContactParams::preferElastoPlasticFriction): each contact is attached to a vertex of the shell,
+ * and releases its friction preload when it moves on to another vertex.
  *
  * @warning Experimental. Self-contact of the shell is not supported with an IMLS collider: it
  * yields no contacts. With ExperimentalEvalParams::explicitNormals, contacts with the surface have

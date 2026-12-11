@@ -18,6 +18,7 @@
 
 #include "mochi_active_collisions.h"
 #include "mochi_common_components.h"
+#include "mochi_contact_anchors.h"
 #include "mochi_contact_pair_params.h"
 #include "mochi_discretization_components.h"
 #include "mochi_ecs.h"
@@ -784,6 +785,7 @@ using ContactAssemblyRegWith = ecs::PartialRegistry<
     CFemSurfaceDiscretization const,
     TagStaticActor const,
     TagRigidActor const,
+    TagDeformableFrictionAnchors const,
     TagShellActor const,
     TagUseDeformableContactSkin const,
     TagRodActor const,
