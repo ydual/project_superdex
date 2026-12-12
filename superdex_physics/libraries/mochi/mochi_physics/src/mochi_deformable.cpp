@@ -175,6 +175,56 @@ std::optional<Real3> deformable::TranslateRootForRecentering(
   return shift;
 }
 
+// Deformed coordinates of the nodes of a contact element, in the actor's local frame.
+template <typename DiscretizationT, int kNumEleNodes, typename ElementT>
+static NdArray<Vec4r, kNumEleNodes> ContactElementNodeCoords(
+    ElementT const& element,
+    ColumnVectorView<real const> displacements) {
+  auto const baseElementDofIndices = kSpaceDim3 * element.GetBaseElement().Nodes();
+  NdArray<Vec4r, kNumEleNodes> nodeCoords;
+  for (int j = 0; j < kNumEleNodes; ++j) {
+    if constexpr (std::is_same_v<DiscretizationT, CFemBoundaryDiscretization>) {
+      nodeCoords[j] = ToSimd(element.nodesCrdsPhys[j]);
+    } else {
+      nodeCoords[j] = ToSimd(element.coordinates[element.Nodes()[j]]);
+    }
+    nodeCoords[j] += Load<3, Vec4r>(&displacements[baseElementDofIndices[j]]);
+  }
+  return nodeCoords;
+}
+
+// Unit surface normal of a contact element at a quadrature point, in the actor's local frame, for
+// the deformed node coordinates. Linear elements have a constant normal across their quadrature
+// points.
+template <typename DiscretizationT, typename ElementT, size_t kNumEleNodes>
+static Vec4r ContactElementNormal(
+    ElementT const& element,
+    int quadPointIndex,
+    NdArray<Vec4r, kNumEleNodes> const& nodeCoords) {
+  Vec4r normal;
+  if constexpr (std::is_same_v<DiscretizationT, CFemBoundaryDiscretization>) {
+    // Tetrahedral trace: evaluate the deformed normal from the tetrahedral map.
+    Vec4r vmap;
+    VMatrix3x3r vdmap;
+    element.QuadraturePointEvaluateMap(quadPointIndex, nodeCoords, vmap, vdmap);
+    real const det = Det3x3(vdmap);
+    real unused = 0_r;
+    element.QuadraturePointEvaluateWeightNormal(
+        quadPointIndex, det, Invert3x3(vdmap, det), unused, normal);
+  } else {
+    // Triangular surface: evaluate the deformed tangent map as in Pk2DElement::Initialize.
+    Vec4r tangent0{};
+    Vec4r tangent1{};
+    for (int f = 0; f < static_cast<int>(kNumEleNodes); ++f) {
+      auto const& dBasis = ElementT::kBasisEvaluatedParametric.kDBasisEvaluated[quadPointIndex][f];
+      tangent0 += nodeCoords[f] * dBasis[0];
+      tangent1 += nodeCoords[f] * dBasis[1];
+    }
+    normal = Normalize<3>(Cross3(tangent0, tangent1));
+  }
+  return normal;
+}
+
 template <bool kIsSync, typename DiscretizationT>
 void deformable::SetupActiveCollisionNormals(
     ecs::Excluded<TagShellActor, TagRodActor, TagUseDeformableContactSkin>,
@@ -206,45 +256,11 @@ void deformable::SetupActiveCollisionNormals(
       activeCollisions,
       [&](auto const& discretizationImpl, int elementIndex, int quadPointIndex) -> Vec4r {
         using DiscretizationImplT = std::decay_t<decltype(discretizationImpl)>;
-        static int constexpr kNumEleNodes = DiscretizationImplT::kNumEleNodes;
         auto const& element = discretizationImpl.femElements[elementIndex];
-        auto const baseElementDofIndices = kSpaceDim3 * element.GetBaseElement().Nodes();
-        NdArray<Vec4r, kNumEleNodes> nodeCoords;
-        for (int j = 0; j < kNumEleNodes; ++j) {
-          if constexpr (std::is_same_v<DiscretizationT, CFemBoundaryDiscretization>) {
-            nodeCoords[j] = ToSimd(element.nodesCrdsPhys[j]);
-          } else {
-            nodeCoords[j] = ToSimd(element.coordinates[element.Nodes()[j]]);
-          }
-          nodeCoords[j] += Load<3, Vec4r>(&displForNormals[baseElementDofIndices[j]]);
-        }
-
-        // Compute the surface normal in the colliding actor's local frame. Linear elements have a
-        // constant normal across their quadrature points.
-        Vec4r normalColliding;
-        if constexpr (std::is_same_v<DiscretizationT, CFemBoundaryDiscretization>) {
-          // Tetrahedral trace: evaluate the deformed normal from the tetrahedral map.
-          Vec4r vmap;
-          VMatrix3x3r vdmap;
-          element.QuadraturePointEvaluateMap(quadPointIndex, nodeCoords, vmap, vdmap);
-          real const det = Det3x3(vdmap);
-          real unused = 0_r;
-          element.QuadraturePointEvaluateWeightNormal(
-              quadPointIndex, det, Invert3x3(vdmap, det), unused, normalColliding);
-        } else {
-          // Triangular surface: evaluate the deformed tangent map as in Pk2DElement::Initialize.
-          using ElementImplT = std::decay_t<decltype(element)>;
-          Vec4r tangent0{};
-          Vec4r tangent1{};
-          for (int f = 0; f < kNumEleNodes; ++f) {
-            auto const& dBasis =
-                ElementImplT::kBasisEvaluatedParametric.kDBasisEvaluated[quadPointIndex][f];
-            tangent0 += nodeCoords[f] * dBasis[0];
-            tangent1 += nodeCoords[f] * dBasis[1];
-          }
-          normalColliding = Normalize<3>(Cross3(tangent0, tangent1));
-        }
-        return normalColliding;
+        auto const nodeCoords =
+            ContactElementNodeCoords<DiscretizationT, DiscretizationImplT::kNumEleNodes>(
+                element, displForNormals);
+        return ContactElementNormal<DiscretizationT>(element, quadPointIndex, nodeCoords);
       });
 }
 
@@ -263,6 +279,78 @@ MOCHI_SETUP_ACTIVE_COLLISIONS_KINEMATICS_INST(/*kIsSync*/ true, CFemBoundaryDisc
 MOCHI_SETUP_ACTIVE_COLLISIONS_KINEMATICS_INST(/*kIsSync*/ false, CFemSurfaceDiscretization);
 MOCHI_SETUP_ACTIVE_COLLISIONS_KINEMATICS_INST(/*kIsSync*/ true, CFemSurfaceDiscretization);
 #undef MOCHI_SETUP_ACTIVE_COLLISIONS_KINEMATICS_INST
+
+void deformable::AddCollidingNormalStageStartGradient(
+    entt::registry const& reg,
+    entt::entity e,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<Real3 const> dEnergyDNormal,
+    Span<real const> weights,
+    ColumnVectorView<real> outRes) {
+  MOCHI_PROFILE_SCOPE();
+  if (reg.any_of<TagShellActor, TagRodActor, TagUseDeformableContactSkin>(e) ||
+      query.jacColliderFromWorldStageStart.size() != 1) {
+    return;
+  }
+  MOCHI_ASSERT_VERBOSE(isize(dEnergyDNormal) == isize(query.sampleIndices));
+  ColumnVectorView<real const> const displacements =
+      reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(e).value;
+  int const dofsOffset = reg.get<CDofOffset const>(e).dofsOffset;
+  // The normals map from the local frame of the actor to the collider frame as in
+  // SetupActiveCollisionNormalsFromElements: n = A n_local, so the gradient wrt n_local is Aᵀ g.
+  VMatrix3x3r const colliderFromLocal = Dot3x3(
+      query.jacColliderFromWorldStageStart[0],
+      ToVMatrix3x3(reg.get<CRootTransform const>(e).worldFromLocal.GetRotation()));
+
+  auto const addGradient = [&]<typename DiscretizationT>(DiscretizationT const& femDisc) {
+    femDisc.Visit([&](auto const& discretizationImpl) {
+      using DiscretizationImplT = std::decay_t<decltype(discretizationImpl)>;
+      static int constexpr kNumEleNodes = DiscretizationImplT::kNumEleNodes;
+      static int constexpr kNumQuads = DiscretizationImplT::kNumQuads;
+      for (int s : pointRange) {
+        Real3 const g = dEnergyDNormal[s];
+        if (g == Real3{}) {
+          continue;
+        }
+        int const sample = query.sampleIndices[s];
+        auto const& element = discretizationImpl.femElements[sample / kNumQuads];
+        int const quadPointIndex = sample % kNumQuads;
+        Real3 const gLocal = ToReal3(DotVecMat3x3(ToSimd(g), colliderFromLocal));
+        auto nodeCoords =
+            ContactElementNodeCoords<DiscretizationT, kNumEleNodes>(element, displacements);
+        real size = 0_r;
+        for (int j = 1; j < kNumEleNodes; ++j) {
+          size = Max(size, Norm(ToReal3(nodeCoords[j]) - ToReal3(nodeCoords[0])));
+        }
+        real const h = (MOCHI_USE_DOUBLE_PRECISION ? 1e-6_r : 1e-3_r) * size;
+        auto const baseElementDofIndices = kSpaceDim3 * element.GetBaseElement().Nodes();
+        for (int j = 0; j < kNumEleNodes; ++j) {
+          Real3 const position = ToReal3(nodeCoords[j]);
+          for (int c = 0; c < kSpaceDim3; ++c) {
+            Real3 moved = position;
+            moved[c] = position[c] + h;
+            nodeCoords[j] = ToSimd(moved);
+            Real3 const normalPlus = ToReal3(
+                ContactElementNormal<DiscretizationT>(element, quadPointIndex, nodeCoords));
+            moved[c] = position[c] - h;
+            nodeCoords[j] = ToSimd(moved);
+            Real3 const normalMinus = ToReal3(
+                ContactElementNormal<DiscretizationT>(element, quadPointIndex, nodeCoords));
+            nodeCoords[j] = ToSimd(position);
+            outRes[dofsOffset + baseElementDofIndices[j] + c] +=
+                weights[sample] * Dot(gLocal, normalPlus - normalMinus) * (0.5_r / h);
+          }
+        }
+      }
+    });
+  };
+  if (auto const* femDisc = reg.try_get<CFemBoundaryDiscretization const>(e)) {
+    addGradient(*femDisc);
+  } else if (auto const* femSurfaceDisc = reg.try_get<CFemSurfaceDiscretization const>(e)) {
+    addGradient(*femSurfaceDisc);
+  }
+}
 
 template <typename ElementT>
 static void ComputeAsyncContactResponseImpl(

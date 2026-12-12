@@ -519,94 +519,118 @@ TEST(ContactPenalties, StageStartEnergyGradsMatchFiniteDifferences) {
   Real3 const posColliding = Real3{1e-3_r, -4e-4_r, 2e-3_r};
   Real3 const posStageStart = Real3{-5e-4_r, 3e-4_r, 1e-3_r};
   Real3 const anchorOffset = Real3{4e-4_r, 1e-4_r, -3e-4_r};
-  for (bool const elastoPlastic : {false, true}) {
-    for (auto const& p : params) {
-      if (elastoPlastic && p.coulombFrictionCoefficient == 0_r) {
-        continue;
+  // With friction fading, the colliding normal, opposed to the SDF gradient up to a tilt.
+  Real3 const normalColliding = Normalize(Real3{0.3_r, -1_r, 0.25_r});
+  for (bool const fade : {false, true}) {
+    for (bool const elastoPlastic : {false, true}) {
+      for (auto const& p : params) {
+        if (elastoPlastic && p.coulombFrictionCoefficient == 0_r) {
+          continue;
+        }
+        ContactEvalConfig config;
+        config.explicitNormals = true;
+        config.fadeFriction = fade;
+        config.validCollidingNormals = fade;
+        config.elastoPlasticFriction = elastoPlastic;
+        auto evaluate = [&]<GradTarget kGradTarget>(
+                            real d0, Real3 const& g0, Real3 const& nColliding, double* energy,
+                            Real3* force, real* dD0, Real3* dG0, Real3* dNColliding) {
+          double energies[1] = {};
+          Real3 forces[1] = {};
+          real dD0s[1] = {};
+          Real3 dG0s[1] = {};
+          Real3 dNCollidings[1] = {};
+          Real3 const nCollidings[1] = {nColliding};
+          real const dists[1] = {distance};
+          Real3 const grads[1] = {grad};
+          real const dists0[1] = {d0};
+          Real3 const grads0[1] = {g0};
+          Real3 const pos[1] = {posColliding};
+          Real3 const pos0[1] = {posStageStart};
+          Real3 const anchors[1] = {anchorOffset};
+          bool constexpr kPrevious = kGradTarget == GradTarget::Previous;
+          ComputeBatchCollisionForceDForce<1, kGradTarget>(
+              kPrevious ? Span<double>{} : Span<double>{energies},
+              kPrevious ? Span<Real3>{forces} : Span<Real3>{},
+              Span<VMatrix3x3r>{},
+              Span<real const>{dists},
+              Span<Real3 const>{grads},
+              Span<real const>{dists0},
+              Span<Real3 const>{grads0},
+              fade ? Span<Real3 const>{nCollidings} : Span<Real3 const>{},
+              Span<Real3 const>{pos},
+              Span<Real3 const>{pos0},
+              elastoPlastic ? Span<Real3 const>{anchors} : Span<Real3 const>{},
+              p,
+              config,
+              kDt,
+              /*assemEnergy*/ !kPrevious,
+              /*assemForce*/ kPrevious,
+              /*assemDForce*/ false,
+              /*isSdfGradUnitary*/ false,
+              /*isNormalCollidingUnitary*/ true,
+              {},
+              {},
+              {},
+              nullptr,
+              kPrevious ? Span<real>{dD0s} : Span<real>{},
+              kPrevious ? Span<Real3>{dG0s} : Span<Real3>{},
+              kPrevious && fade ? Span<Real3>{dNCollidings} : Span<Real3>{});
+          if (energy) {
+            *energy = energies[0];
+          }
+          if (force) {
+            *force = forces[0];
+          }
+          if (dD0) {
+            *dD0 = dD0s[0];
+          }
+          if (dG0) {
+            *dG0 = dG0s[0];
+          }
+          if (dNColliding) {
+            *dNColliding = dNCollidings[0];
+          }
+        };
+        real dD0 = 0_r;
+        Real3 dG0;
+        Real3 dNColliding;
+        evaluate.operator()<GradTarget::Previous>(
+            distance, grad, normalColliding, nullptr, nullptr, &dD0, &dG0, &dNColliding);
+        auto energyAt = [&](real d0, Real3 const& g0, Real3 const* nColliding = nullptr) {
+          double energy = 0.0;
+          evaluate.operator()<GradTarget::Current>(
+              d0, g0, nColliding ? *nColliding : normalColliding, &energy, nullptr, nullptr,
+              nullptr, nullptr);
+          return energy;
+        };
+        real constexpr kEps = 1e-7_r;
+        real const dD0Fd =
+            real((energyAt(distance + kEps, grad) - energyAt(distance - kEps, grad)) / (2 * kEps));
+        Real3 dG0Fd;
+        Real3 dNCollidingFd;
+        for (int i = 0; i < 3; ++i) {
+          Real3 delta = {};
+          delta[i] = kEps;
+          dG0Fd[i] = real((energyAt(distance, grad + delta) - energyAt(distance, grad - delta)) /
+                          (2 * kEps));
+          Real3 const nPertP = normalColliding + delta;
+          Real3 const nPertM = normalColliding - delta;
+          dNCollidingFd[i] = real(
+              (energyAt(distance, grad, &nPertP) -
+               energyAt(distance, grad, &nPertM)) /
+              (2 * kEps));
+        }
+        real constexpr tol = 1e-5_r;
+        EXPECT_NEAR(dD0, dD0Fd, tol * Max(Abs(dD0Fd), 1e-8_r));
+        EXPECT_LT(Norm(dG0 - dG0Fd), tol * Max(Norm(dG0Fd), 1e-8_r))
+            << "elasto-plastic " << elastoPlastic << ": " << dG0[0] << " " << dG0[1] << " "
+            << dG0[2] << " vs " << dG0Fd[0] << " " << dG0Fd[1] << " " << dG0Fd[2];
+        EXPECT_GT(Norm(dG0Fd), 0_r);
+        EXPECT_LT(Norm(dNColliding - dNCollidingFd), tol * Max(Norm(dNCollidingFd), 1e-8_r))
+            << "fade " << fade << ", elasto-plastic " << elastoPlastic;
+        EXPECT_EQ(fade, Norm(dNCollidingFd) > 0_r);
       }
-      ContactEvalConfig config;
-      config.explicitNormals = true;
-      config.fadeFriction = false;
-      config.validCollidingNormals = false;
-      config.elastoPlasticFriction = elastoPlastic;
-      auto evaluate = [&]<GradTarget kGradTarget>(
-                          real d0, Real3 const& g0, double* energy, Real3* force, real* dD0,
-                          Real3* dG0) {
-        double energies[1] = {};
-        Real3 forces[1] = {};
-        real dD0s[1] = {};
-        Real3 dG0s[1] = {};
-        real const dists[1] = {distance};
-        Real3 const grads[1] = {grad};
-        real const dists0[1] = {d0};
-        Real3 const grads0[1] = {g0};
-        Real3 const pos[1] = {posColliding};
-        Real3 const pos0[1] = {posStageStart};
-        Real3 const anchors[1] = {anchorOffset};
-        bool constexpr kPrevious = kGradTarget == GradTarget::Previous;
-        ComputeBatchCollisionForceDForce<1, kGradTarget>(
-            kPrevious ? Span<double>{} : Span<double>{energies},
-            kPrevious ? Span<Real3>{forces} : Span<Real3>{},
-            Span<VMatrix3x3r>{},
-            Span<real const>{dists},
-            Span<Real3 const>{grads},
-            Span<real const>{dists0},
-            Span<Real3 const>{grads0},
-            Span<Real3 const>{},
-            Span<Real3 const>{pos},
-            Span<Real3 const>{pos0},
-            elastoPlastic ? Span<Real3 const>{anchors} : Span<Real3 const>{},
-            p,
-            config,
-            kDt,
-            /*assemEnergy*/ !kPrevious,
-            /*assemForce*/ kPrevious,
-            /*assemDForce*/ false,
-            /*isSdfGradUnitary*/ false,
-            /*isNormalCollidingUnitary*/ true,
-            {},
-            {},
-            {},
-            nullptr,
-            kPrevious ? Span<real>{dD0s} : Span<real>{},
-            kPrevious ? Span<Real3>{dG0s} : Span<Real3>{});
-        if (energy) {
-          *energy = energies[0];
-        }
-        if (force) {
-          *force = forces[0];
-        }
-        if (dD0) {
-          *dD0 = dD0s[0];
-        }
-        if (dG0) {
-          *dG0 = dG0s[0];
-        }
-      };
-      real dD0 = 0_r;
-      Real3 dG0;
-      evaluate.operator()<GradTarget::Previous>(distance, grad, nullptr, nullptr, &dD0, &dG0);
-      auto energyAt = [&](real d0, Real3 const& g0) {
-        double energy = 0.0;
-        evaluate.operator()<GradTarget::Current>(d0, g0, &energy, nullptr, nullptr, nullptr);
-        return energy;
-      };
-      real constexpr kEps = 1e-7_r;
-      real const dD0Fd =
-          real((energyAt(distance + kEps, grad) - energyAt(distance - kEps, grad)) / (2 * kEps));
-      Real3 dG0Fd;
-      for (int i = 0; i < 3; ++i) {
-        Real3 delta = {};
-        delta[i] = kEps;
-        dG0Fd[i] = real((energyAt(distance, grad + delta) - energyAt(distance, grad - delta)) /
-                        (2 * kEps));
-      }
-      real constexpr tol = 1e-5_r;
-      EXPECT_NEAR(dD0, dD0Fd, tol * Max(Abs(dD0Fd), 1e-8_r));
-      EXPECT_LT(Norm(dG0 - dG0Fd), tol * Max(Norm(dG0Fd), 1e-8_r))
-          << "elasto-plastic " << elastoPlastic << ": " << dG0[0] << " " << dG0[1] << " "
-          << dG0[2] << " vs " << dG0Fd[0] << " " << dG0Fd[1] << " " << dG0Fd[2];
-      EXPECT_GT(Norm(dG0Fd), 0_r);
     }
   }
 }

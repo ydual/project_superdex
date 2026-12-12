@@ -4837,9 +4837,16 @@ static void AssembleContactPairRanges(
           if (rimlsFrozen) {
             response.dEnergyDDistanceStageStart.resize_noinit(numContacts);
             response.dEnergyDGradStageStart.resize_noinit(numContacts);
+            // Colliding normals that depend on the stage-start state, through friction fading.
+            if (configPair.validCollidingNormals && configPair.fadeFriction) {
+              response.dEnergyDNormalCollidingStageStart.resize_noinit(numContacts);
+            } else {
+              response.dEnergyDNormalCollidingStageStart.clear();
+            }
           } else {
             response.dEnergyDDistanceStageStart.clear();
             response.dEnergyDGradStageStart.clear();
+            response.dEnergyDNormalCollidingStageStart.clear();
           }
         }
         ComputeCollisionResponseRange<kGradTarget>(
@@ -4872,6 +4879,16 @@ static void AssembleContactPairRanges(
                 taskRes)) {
           responseJacs = pair.UsesLinearElementMap() ? Span<ContactJac const*>{}
                                                      : jacs.subspan(0, pair.numCollidingJacs);
+          if (!response.dEnergyDNormalCollidingStageStart.empty()) {
+            deformable::AddCollidingNormalStageStartGradient(
+                reg,
+                entity0,
+                query,
+                pairWork.pointRange,
+                MakeConstSpan(response.dEnergyDNormalCollidingStageStart),
+                samples.weights,
+                taskRes);
+          }
         }
         auto const assembleResponse = [&](CollisionResponseResult const& anyResponse,
                                           double* obj,

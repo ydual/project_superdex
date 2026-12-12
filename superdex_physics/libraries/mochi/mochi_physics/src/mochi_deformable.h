@@ -81,6 +81,21 @@ void SetupActiveCollisionNormals(
     CContactSamples<TimeStep::Current> const& contactPositions,
     CActiveCollisions<kIsSync, TimeStep::Current>& activeCollisions);
 
+// Adds to outRes the gradient of the contact energy wrt the stage-start displacements of the
+// colliding actor e, a soft actor or a shell without contact skin, through the stage-start
+// normals of its contact samples (see SetupActiveCollisionNormals): for each contact s in
+// pointRange, weights[sample] (∂n_s/∂u)ᵀ dEnergyDNormal[s], with n_s the normal of the sample in
+// the collider frame of the query. The derivatives of the normals are central finite differences
+// of the element normals. Does nothing for other actors.
+void AddCollidingNormalStageStartGradient(
+    entt::registry const& reg,
+    entt::entity e,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<Real3 const> dEnergyDNormal,
+    Span<real const> weights,
+    ColumnVectorView<real> outRes);
+
 // With ReportsContactNonPotentialTerms, the response also holds the non-potential terms of its
 // samples (see CDeformablePointAsyncCollisionsResponse::GetNonPotentialEnergy). With
 // ReportsContactTrustMargin, outTrustMargin is lowered to the minimum trust margin of the contacts

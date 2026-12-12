@@ -43,13 +43,15 @@ using test::Rollout;
 class SoftGradient : public test::DeformableGradientTest {
  public:
   // A box of the given size divided into cells[0] x cells[1] x cells[2] cubes, with its lowest
-  // corner at corner, with velocity-regularized friction, and optionally an IMLS collider.
+  // corner at corner, rotated about it, with velocity-regularized friction, and optionally an IMLS
+  // collider.
   Actor* CreateBlock(
       Int3 cells,
       Real3 size,
       Real3 corner,
       bool imls = false,
-      real youngsModulus = 1e5_r) {
+      real youngsModulus = 1e5_r,
+      Quaternion rotation = Quaternion::Identity()) {
     auto&& [coordinates, connectivity] = UniformCubeTetMeshData(cells, size);
     SoftActorParams params;
     params.name = "Block";
@@ -60,6 +62,7 @@ class SoftGradient : public test::DeformableGradientTest {
     params.material.neoHookean.youngsModulus = youngsModulus;
     params.material.neoHookean.poissonRatio = 0.3_r;
     params.worldFromLocal.SetTranslation(corner);
+    params.worldFromLocal.SetRotation(rotation);
     params.contact.coulombFrictionCoefficient = 0.5_r;
     params.contact.preferElastoPlasticFriction = false;
     ExperimentalSoftActorParams experimentalParams;
@@ -228,6 +231,34 @@ TEST_F(SoftGradient, SlideOnImlsSlab) {
   for (real const fdStep : {1e-3_r, 1e-4_r, 1e-5_r}) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
     ExpectMatch(Run(block, rollout, {0.5_r, 0.8_r}, fdStep), 1e-3_r);
+  }
+}
+
+// A block with an IMLS collider, tilted on an edge, thrown onto a soft slab with an IMLS collider,
+// so that friction fades with the alignment of the normals of the slab and of the block, which
+// change with the stage-start state of both. Finite differences of several steps agree with the
+// gradient to 1e-5; without the derivative of the fading they disagreed by 5e-4.
+TEST_F(SoftGradient, TiltedBlockOnImlsSlab) {
+  test::CreateGroundPlane(_mochiContext, _scene);
+  CreateBlock(Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r}, true);
+  Actor* block = CreateBlock(
+      Int3{3, 3, 3},
+      Real3{0.09_r, 0.09_r, 0.09_r},
+      Real3{-0.06_r, 0.104_r, -0.04_r},
+      true,
+      1e5_r,
+      Quaternion::FromRotationVector(Real3{0.25_r, 0_r, 0.35_r}));
+  MakeDifferentiable();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  Settle(10);
+  auto const rollout = InitialVelocityRollout(block, SlideField(block));
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  for (real const fdStep : {1e-4_r, 1e-5_r}) {
+    _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+    ExpectMatch(Run(block, rollout, {0.5_r}, fdStep), 1e-4_r);
   }
 }
 

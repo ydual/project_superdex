@@ -573,6 +573,9 @@ struct CollisionResponseResult : public NoCopy {
   // allocator of the constructor.
   DynamicArray<real> dEnergyDDistanceStageStart = {};
   DynamicArray<Real3> dEnergyDGradStageStart = {};
+  // Likewise, computed with them if also sized like the force: the gradient of the energy wrt the
+  // stage-start colliding normal (see BatchStageStartEnergyGrads::dNormalColliding).
+  DynamicArray<Real3> dEnergyDNormalCollidingStageStart = {};
 
   CollisionResponseResult() = default;
 
@@ -724,11 +727,18 @@ struct BatchCollisionResponse {
 // that friction and damping take with explicit normals (GradTarget::Previous only). The stage-start
 // force of the response includes the distance term only along the SDF gradient, as the gradient of
 // the distance wrt the contact point; colliders whose stage-start distance and normal also depend on
-// other DoFs (deforming surfaces) need these.
+// other DoFs (deforming surfaces) need these. With friction fading (see
+// ExperimentalEvalParams::fadeFriction), the energy also depends on the alignment of the stage-start
+// SDF gradient with the stage-start colliding normal: dGrad includes its term, and
+// dNormalColliding is the gradient wrt the colliding normal, which colliding actors whose normal
+// depends on their DoFs need.
 template <int kBatchSize>
 struct BatchStageStartEnergyGrads {
   BatchReal<kBatchSize> dDistance;
   BatchReal3<kBatchSize> dGrad;
+  BatchReal3<kBatchSize> dNormalColliding;
+  // Gradient of the dissipation energy wrt the norm of the normal force it takes (internal).
+  BatchReal<kBatchSize> dForceNorm;
 };
 
 // Penalty energy, force, force derivative and force norm of a batch of contacts, scaled by the
@@ -1391,6 +1401,8 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       outDForce += Outer(dFPenalty * dEnergyFactor, sdfGrad);
     }
     if (outStageStart) {
+      // The energy is the force norm times the energy factor.
+      outStageStart->dForceNorm = StaticCast<V>(energyFactor);
       // The force term above is -dE/dd0 times the gradient of the distance.
       outStageStart->dDistance = -dFPenalty * StaticCast<V>(energyFactor);
       // n = g / |g|: dE/dg = (I - n n^T) dE/dn / |g|.
@@ -1680,6 +1692,21 @@ MOCHI_FORCE_INLINE
         isNormalCollidingUnitary,
         outNonPotential,
         outStageStart);
+    // With friction fading, the dissipation energy is the fade factor times that without it, with
+    // a factor (c - a) / (c + 1) of the alignment a = nCollider · nColliding of the stage-start
+    // normals where positive.
+    if (outStageStart) {
+      outStageStart->dNormalColliding = {};
+      if (useAlignmentFading && config.explicitNormals) {
+        V const fading = alignmentFactor > V{0_r};
+        V const unfadedForceNorm =
+            Select(fading, fPenalty / Select(fading, alignmentFactor, V{1_r}), V{0_r});
+        V const dEnergyDAlignment =
+            -unfadedForceNorm * outStageStart->dForceNorm * V{1_r / (cutoff + 1_r)};
+        outStageStart->dGrad += dEnergyDAlignment * nColliding;
+        outStageStart->dNormalColliding = dEnergyDAlignment * nCollider;
+      }
+    }
   } else if constexpr (kGradTarget == GradTarget::Current) {
     if (outDForceAnchor) {
       *outDForceAnchor = {};
@@ -1689,6 +1716,7 @@ MOCHI_FORCE_INLINE
     if (outStageStart) {
       outStageStart->dDistance = {};
       outStageStart->dGrad = {};
+      outStageStart->dNormalColliding = {};
     }
   }
 
@@ -1738,7 +1766,8 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
     Span<VSymMatrix3x3r> outDForceAnchor = {},
     real* outTrustMargin = nullptr,
     Span<real> outDEnergyDDistanceStageStart = {},
-    Span<Real3> outDEnergyDGradStageStart = {}) {
+    Span<Real3> outDEnergyDGradStageStart = {},
+    Span<Real3> outDEnergyDNormalCollidingStageStart = {}) {
   bool const assemNonPotential = !outNonPotentialEnergy.empty();
   bool const assemStageStart =
       kGradTarget == GradTarget::Previous && !outDEnergyDGradStageStart.empty();
@@ -1786,6 +1815,11 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
   if (assemStageStart) {
     Store<kBatchSize>(outDEnergyDDistanceStageStart.data(), stageStart.dDistance);
     StoreTransposed<kBatchSize>(&outDEnergyDGradStageStart[0][0], stageStart.dGrad);
+    if (!outDEnergyDNormalCollidingStageStart.empty()) {
+      MOCHI_ASSERT_VERBOSE(outDEnergyDNormalCollidingStageStart.size() == kBatchSize);
+      StoreTransposed<kBatchSize>(
+          &outDEnergyDNormalCollidingStageStart[0][0], stageStart.dNormalColliding);
+    }
   }
   if (assemNonPotential) {
     Store<kBatchSize>(outNonPotentialEnergy.data(), nonPotential.energy);

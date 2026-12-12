@@ -67,6 +67,9 @@ static void ApplyColliderWeightsToCollisionResponse(
     if (assemForce && isize(outResponse.dEnergyDGradStageStart) > s) {
       outResponse.dEnergyDDistanceStageStart[s] *= colliderWeight;
       outResponse.dEnergyDGradStageStart[s] *= colliderWeight;
+      if (isize(outResponse.dEnergyDNormalCollidingStageStart) > s) {
+        outResponse.dEnergyDNormalCollidingStageStart[s] *= colliderWeight;
+      }
     }
   }
 }
@@ -123,6 +126,8 @@ void mochi::ComputeCollisionResponseRange(
   bool const assemStageStart = kGradTarget == GradTarget::Previous && assemForce &&
       isize(outResponse.dEnergyDGradStageStart) == isize(contactQuery.sampleIndices) &&
       isize(outResponse.dEnergyDDistanceStageStart) == isize(contactQuery.sampleIndices);
+  bool const assemNormalCollidingStageStart = assemStageStart &&
+      isize(outResponse.dEnergyDNormalCollidingStageStart) == isize(contactQuery.sampleIndices);
 
   // Compute the contact response of all contact samples, in batches to improve performance.
   for (int s = pointRange.Min(); s <= pointRange.Max(); s += kCollResponseBatchSize) {
@@ -164,7 +169,10 @@ void mochi::ComputeCollisionResponseRange(
           assemStageStart ? MakeSpan(outResponse.dEnergyDDistanceStageStart).subspan(s, N)         \
                           : Span<real>{},                                                          \
           assemStageStart ? MakeSpan(outResponse.dEnergyDGradStageStart).subspan(s, N)             \
-                          : Span<Real3>{});                                                        \
+                          : Span<Real3>{},                                                         \
+          assemNormalCollidingStageStart                                                           \
+              ? MakeSpan(outResponse.dEnergyDNormalCollidingStageStart).subspan(s, N)              \
+              : Span<Real3>{});                                                                    \
     }                                                                                              \
     break;
 
