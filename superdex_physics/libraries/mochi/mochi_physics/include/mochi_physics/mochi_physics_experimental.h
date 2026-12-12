@@ -56,9 +56,12 @@ struct PrefabParams;
 
 /**
  * @brief Default finite-difference epsilon used by @ref BackPropagationSolverParams::epsFiniteDiff.
+ *
+ * @details In double precision, small enough to resolve friction that changes over slips of
+ * 1e-4 m, as velocity-regularized friction does at the default falloff velocity and 10 ms steps.
  */
 inline constexpr real kDefaultBackPropagationEpsFiniteDiff =
-    MOCHI_USE_DOUBLE_PRECISION ? 1e-7_r : 1e-4_r;
+    MOCHI_USE_DOUBLE_PRECISION ? 2.5e-8_r : 1e-4_r;
 } // namespace mochi
 
 namespace mochi::experimental {

@@ -410,6 +410,53 @@ TEST_F(SoftGradient, ElastoPlasticFrictionBetweenImlsSurfaces) {
   }
 }
 
+// A block with an IMLS collider thrown in the air at another, which it strikes with a glancing
+// blow and sets spinning, with velocity-regularized and elasto-plastic friction. Velocity friction
+// changes from sticking to sliding over a slip of 1e-4 m, frictionFalloffVel times the time step,
+// with a kink at zero slip, which the finite-difference Hessian-vector products of the back
+// propagation cross for contacts that nearly stick: with an epsilon of 1e-7 m, the gradient was off
+// by 7e-4 after 40 steps. Finite differences agree with it to 2e-4.
+TEST_F(SoftGradient, GlancingBlowBetweenImlsSurfaces) {
+  _scene->SetGravity(Real3{});
+  Actor* target = CreateBlock(
+      Int3{3, 3, 3},
+      Real3{0.09_r, 0.09_r, 0.09_r},
+      Real3{0.005_r, 0_r, 0_r},
+      true,
+      1e5_r,
+      Quaternion::FromRotationVector(Real3{0.1_r, 0.3_r, 0.05_r}));
+  Actor* block = CreateBlock(
+      Int3{3, 3, 3},
+      Real3{0.09_r, 0.09_r, 0.09_r},
+      Real3{-0.095_r, 0.02_r, 0.05_r},
+      true,
+      1e5_r,
+      Quaternion::FromRotationVector(Real3{-0.2_r, 0.1_r, 0.15_r}));
+  MakeDifferentiable();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  std::vector<real> field(static_cast<size_t>(block->GetNumDofs()), 0_r);
+  for (size_t i = 0; i < field.size(); i += 3) {
+    field[i] = 0.7_r;
+    field[i + 2] = -0.5_r;
+  }
+  auto rollout = InitialVelocityRollout(block, field);
+  rollout.numSteps = 40;
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  for (bool const elastoPlastic : {false, true}) {
+    for (Actor* actor : {target, block}) {
+      ContactParams contact = actor->GetContactParams(test::ExpectOK{});
+      contact.preferElastoPlasticFriction = elastoPlastic;
+      contact.preslidingDisplacement = 1e-3_r;
+      actor->SetContactParams(contact, test::ExpectOK{});
+    }
+    _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+    ExpectMatch(Run(target, rollout, {1_r}, 1e-5_r), 2e-4_r);
+  }
+}
+
 // A block on a moving rigid plate with elasto-plastic friction: see CheckFrictionOnMovingRigidPlate.
 TEST_F(SoftGradient, ElastoPlasticFrictionOnMovingRigidPlate) {
   CheckFrictionOnMovingRigidPlate(/*elastoPlastic*/ true);

@@ -255,8 +255,8 @@ std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet(bool elastoPlasti
   auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
   params.verbosity = VerbosityLevel::Silent;
   // The friction of a sheet at rest changes over displacements of about 1e-6 m, which the default
-  // epsilon of the finite-difference Hessian-vector products (1e-7 m) resolves only to about 1%.
-  params.epsFiniteDiff = 2.5e-8_r;
+  // epsilon of the finite-difference Hessian-vector products (2.5e-8 m) resolves; 1e-7 m resolved
+  // it only to about 1%.
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
   return {top, PushRollout(top, dofs, forces)};
 }
@@ -398,10 +398,8 @@ void ShellGradient::CheckFrictionOnMovingRigidPlate(bool elastoPlastic) {
     return linear[0];
   };
 
-  // See PushOnGround and SetUpPushOnImlsSheet.
   auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
   params.verbosity = VerbosityLevel::Silent;
-  params.epsFiniteDiff = 2.5e-8_r;
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
   StateHandle const start = _scene->CaptureState(test::ExpectOK{});
   MOCHI_DEFER(_scene->ReleaseState(start));
