@@ -18,6 +18,7 @@
 
 #include "mochi_active_collisions.h"
 #include "mochi_contact.h"
+#include "mochi_deformable.h"
 #include "mochi_discretization_components.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_shell.h"
@@ -82,15 +83,17 @@ CRimlsCollider::CRimlsCollider(
 
 // Weights of the vertices of a surface near a point (see rimls::RimlsMesh::MaterialPoint).
 static bool MaterialPointOn(
+    CRimlsCollider const& collider,
     rimls::RimlsMesh const& mesh,
     SpatialHashTable const& hashTable,
-    rimls::RimlsParams const& params,
     Real3 const& position,
     DynamicArray<int>& outVertices,
-    DynamicArray<real>& outWeights) {
+    DynamicArray<real>& outWeights,
+    Real3 const* selfRestPosition) {
   DynamicArray<int> candidates;
   hashTable.IteratePointsNearPosition(
       position, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  collider.ExcludeSelfNeighborhood(candidates, selfRestPosition);
   if (candidates.empty()) {
     outVertices.clear();
     outWeights.clear();
@@ -98,22 +101,32 @@ static bool MaterialPointOn(
   }
   // The hash table visits bins in an order that depends on the query cell.
   std::sort(candidates.begin(), candidates.end());
-  return mesh.MaterialPoint(position, MakeConstSpan(candidates), params, outVertices, outWeights);
+  return mesh.MaterialPoint(
+      position, MakeConstSpan(candidates), collider.params, outVertices, outWeights);
 }
 
 bool CRimlsCollider::MaterialPoint(
     Real3 const& positionStageStart,
     DynamicArray<int>& outVertices,
-    DynamicArray<real>& outWeights) const {
+    DynamicArray<real>& outWeights,
+    Real3 const* selfRestPosition) const {
   return MaterialPointOn(
-      meshStageStart, hashTableStageStart, params, positionStageStart, outVertices, outWeights);
+      *this,
+      meshStageStart,
+      hashTableStageStart,
+      positionStageStart,
+      outVertices,
+      outWeights,
+      selfRestPosition);
 }
 
 bool CRimlsCollider::MaterialPointOnScratch(
     Real3 const& position,
     DynamicArray<int>& outVertices,
-    DynamicArray<real>& outWeights) const {
-  return MaterialPointOn(mesh, hashTable, params, position, outVertices, outWeights);
+    DynamicArray<real>& outWeights,
+    Real3 const* selfRestPosition) const {
+  return MaterialPointOn(
+      *this, mesh, hashTable, position, outVertices, outWeights, selfRestPosition);
 }
 
 // Sets a surface and its hash table to the vertices of the given displacements.
@@ -193,7 +206,8 @@ void QueryRimlsCollider(
     Span<Real3 const> materialPositions,
     Span<int const> frozenContacts,
     Span<int> outCaptured,
-    bool slipOnStageStartNormal) {
+    bool slipOnStageStartNormal,
+    Span<Real3 const> selfRestPositions) {
   MOCHI_PROFILE_SCOPE();
   int const numPoints = isize(positionsInColliding);
   MOCHI_ASSERT_VERBOSE(materialPositions.empty() || isize(materialPositions) == numPoints);
@@ -210,11 +224,22 @@ void QueryRimlsCollider(
     (*outJacColliderFromWorld)[0] = colliderRotT;
   }
 
+  // Self-contact leaves out the vertices near each point at rest; other actors see them all.
+  bool const detectsSelfContact =
+      selfContact && collider.selfExclusionRadius > 0_r && !selfRestPositions.empty();
+  MOCHI_ASSERT_VERBOSE(!detectsSelfContact || isize(selfRestPositions) == numPoints);
+  auto selfRestPosition = [&](int i) -> Real3 const* {
+    return detectsSelfContact ? &selfRestPositions[i] : nullptr;
+  };
+
   DynamicArray<int> pointVertices;
   DynamicArray<real> pointWeights;
   auto materialPoint = [&](int i, Real3 const& x) {
     return collider.MaterialPoint(
-        materialPositions.empty() ? x : materialPositions[i], pointVertices, pointWeights);
+        materialPositions.empty() ? x : materialPositions[i],
+        pointVertices,
+        pointWeights,
+        selfRestPosition(i));
   };
 
   // Second pass over contacts detected earlier, at the stage start: positions relative to their
@@ -241,6 +266,7 @@ void QueryRimlsCollider(
       candidates.clear();
       collider.hashTableStageStart.IteratePointsNearPosition(
           x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+      collider.ExcludeSelfNeighborhood(candidates, selfRestPosition(i));
       std::sort(candidates.begin(), candidates.end());
       real distance = 0_r;
       Real3 grad;
@@ -272,9 +298,8 @@ void QueryRimlsCollider(
   // Nonzero even without contacts: it marks the collider as deformable.
   int maxRowSize = kSpaceDim3;
 
-  // Self-contact needs the vertices near the sample on the surface to be excluded from its
-  // support, which is not implemented.
-  if (!selfContact) {
+  // A self pair without self-contact yields no contacts: every sample would be on the surface.
+  if (!selfContact || detectsSelfContact) {
     Span<Real3 const> const vertexPositions = collider.mesh.Positions();
     DynamicArray<int> candidates;
     DynamicArray<int> stageStartCandidates;
@@ -292,6 +317,7 @@ void QueryRimlsCollider(
       collider.hashTable.IteratePointsNearPosition(x, [&](int vertexIndex) {
         candidates.push_back(vertexIndex);
       });
+      collider.ExcludeSelfNeighborhood(candidates, selfRestPosition(i));
       if (candidates.empty() || !materialPoint(i, x)) {
         continue;
       }
@@ -306,6 +332,7 @@ void QueryRimlsCollider(
         stageStartCandidates.clear();
         collider.hashTableStageStart.IteratePointsNearPosition(
             x0, [&](int vertexIndex) { stageStartCandidates.push_back(vertexIndex); });
+        collider.ExcludeSelfNeighborhood(stageStartCandidates, selfRestPosition(i));
         std::sort(stageStartCandidates.begin(), stageStartCandidates.end());
         real distanceStageStart = 0_r;
         hasSlipNormal = !stageStartCandidates.empty() &&
@@ -589,6 +616,19 @@ bool AssembleRimlsStageStartGradient(
   return true;
 }
 
+Real3 const* GetRimlsSelfRestPosition(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    Real3& outRestPosition) {
+  if (colliding != collider || reg.get<CRimlsCollider const>(collider).selfExclusionRadius <= 0_r) {
+    return nullptr;
+  }
+  outRestPosition = deformable::ContactSampleRestPosition(reg, colliding, sample);
+  return &outRestPosition;
+}
+
 Real3 AddRimlsSlipAdjoint(
     CRimlsCollider const& collider,
     RimlsStageStartJacobian const& jacobian,
@@ -680,7 +720,13 @@ void RebaseRimlsFrictionAnchors(entt::registry& reg, entt::entity colliding) {
       Span<Real3 const> const vertexPositions = collider->mesh.Positions();
       for (int k = 0; k < isize(result.sampleIndices); ++k) {
         Real3 const x = frame(result.sampleIndices[k]);
-        if (!collider->MaterialPointOnScratch(x, pointVertices, pointWeights)) {
+        Real3 restPosition;
+        if (!collider->MaterialPointOnScratch(
+                x,
+                pointVertices,
+                pointWeights,
+                GetRimlsSelfRestPosition(
+                    reg, colliding, collision.colliderEntity, result.sampleIndices[k], restPosition))) {
           continue;
         }
         Real3 materialPosition = {};
@@ -843,6 +889,12 @@ void Enable(
 
   rimls::RimlsParams const rimlsParams{
       .radius = params.radius, .sigmaR = params.sigmaR, .sigmaN = params.sigmaN};
+  MOCHI_ERROR_IF(
+      params.selfContact && params.selfContactExclusionRadius != 0_r &&
+          !(params.selfContactExclusionRadius > params.radius),
+      error,
+      "IMLS self-contact exclusion radius must exceed the support radius, or be 0 for the default.");
+  MOCHI_ERROR_RETURN(error);
   if (isShell) {
     EnableForShell(reg, e, rimlsParams, error);
   } else {
@@ -850,10 +902,14 @@ void Enable(
   }
   MOCHI_ERROR_RETURN(error);
 
+  auto& collider = reg.get<CRimlsCollider>(e);
+  collider.selfExclusionRadius = !params.selfContact ? 0_r
+      : params.selfContactExclusionRadius > 0_r      ? params.selfContactExclusionRadius
+                                                     : 2_r * params.radius;
   UpdateRimlsCollider(
       reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e),
       reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(e),
-      reg.get<CRimlsCollider>(e));
+      collider);
   // Contacts are positioned relative to their material point, which follows the material.
   reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
 }

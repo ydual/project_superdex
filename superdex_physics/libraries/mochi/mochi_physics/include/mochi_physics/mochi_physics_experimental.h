@@ -635,6 +635,24 @@ struct ImlsColliderParams {
 
   /// @brief Scale of the normal weight. 0.5 keeps sharp features, 1.5 smooths them.
   real sigmaN = 1_r;
+
+  /**
+   * @brief Whether the actor's own samples collide with the surface. A sample does not see the
+   * part of the surface around itself: the vertices whose rest positions are within
+   * selfContactExclusionRadius of the rest position of the sample. Parts of the surface that were
+   * apart at rest, such as the two halves of a folded sheet, collide. Shells need not enable
+   * PointCloudColliderParams::selfContact, which the IMLS surface replaces.
+   */
+  bool selfContact = false;
+
+  /**
+   * @brief Distance at rest within which a sample does not collide with its own surface (see
+   * selfContact); 0 for twice the support radius. Must exceed the support radius, so that the
+   * surface around a sample is entirely excluded: smaller distances make samples collide with their
+   * own neighborhood. Features thinner than it at rest, such as the two faces of a thin soft plate,
+   * do not collide with each other.
+   */
+  real selfContactExclusionRadius = 0_r;
 };
 
 /**
@@ -654,8 +672,8 @@ struct ImlsColliderParams {
  * ContactParams::preferElastoPlasticFriction): each contact is attached to a material point of the
  * surface, a smooth blend of the vertices near it, which keeps its friction preload across steps.
  *
- * @warning Experimental. Self-contact is not supported with an IMLS collider: it yields no
- * contacts. A colliding point that penetrates a soft actor deeper than the support radius finds no
+ * @warning Experimental. Self-contact (see ImlsColliderParams::selfContact) is not supported in
+ * differentiable scenes. A colliding point that penetrates a soft actor deeper than the support radius finds no
  * surface vertices, and so no contact. With ExperimentalEvalParams::explicitNormals, contacts with
  * the surface have no friction or damping.
  *

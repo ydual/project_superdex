@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 using namespace mochi;
 using namespace mochi::experimental;
@@ -243,6 +244,17 @@ TEST_F(MochiRimlsShellContactScene, EnableRejectsInvalidParams) {
   Error errorActor;
   EnableImlsCollider(nullptr, ImlsColliderParams{.radius = kImlsRadius}, errorActor);
   EXPECT_FALSE(errorActor.IsOK());
+
+  // Self-contact must exclude at least the support of each sample.
+  Error errorExclusion;
+  EnableImlsCollider(
+      _topActor,
+      ImlsColliderParams{
+          .radius = kImlsRadius,
+          .selfContact = true,
+          .selfContactExclusionRadius = 0.5_r * kImlsRadius},
+      errorExclusion);
+  EXPECT_FALSE(errorExclusion.IsOK());
 }
 
 TEST_F(MochiRimlsShellContactScene, TopShellRestsOnBottomShell) {
@@ -342,37 +354,14 @@ struct BunnyTetMesh {
   DynamicArray<Int4> connectivity;
 };
 
-BunnyTetMesh MakeBunnyTetMesh(real voxelSize) {
-  struct Ellipsoid {
-    Real3 center;
-    Real3 radii;
-  };
-  Ellipsoid const parts[] = {
-      {.center = {0_r, 0.045_r, 0_r}, .radii = {0.06_r, 0.045_r, 0.045_r}}, // body
-      {.center = {0.05_r, 0.085_r, 0_r}, .radii = {0.032_r, 0.028_r, 0.028_r}}, // head
-      {.center = {0.04_r, 0.125_r, 0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
-      {.center = {0.04_r, 0.125_r, -0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
-      {.center = {-0.062_r, 0.05_r, 0_r}, .radii = {0.016_r, 0.016_r, 0.016_r}}, // tail
-      {.center = {0.035_r, 0.012_r, 0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
-      {.center = {0.035_r, 0.012_r, -0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
-  };
-  auto const inside = [&](Real3 const& x) {
-    for (Ellipsoid const& part : parts) {
-      Real3 const q = x - part.center;
-      real const r = Sqr(q[0] / part.radii[0]) + Sqr(q[1] / part.radii[1]) +
-          Sqr(q[2] / part.radii[2]);
-      if (r < 1_r) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  Real3 const lower{-0.085_r, 0_r, -0.05_r};
-  Int3 const numCells{
-      (int)std::ceil(0.18_r / voxelSize),
-      (int)std::ceil(0.165_r / voxelSize),
-      (int)std::ceil(0.1_r / voxelSize)};
+// The tetrahedral mesh of the voxels of a grid, from lower, whose center is inside a region, each
+// split into six tetrahedra around its main diagonal so that neighbor voxels share faces.
+template <class InsideT>
+BunnyTetMesh MakeVoxelTetMesh(
+    Real3 const& lower,
+    Int3 const& numCells,
+    real voxelSize,
+    InsideT const& inside) {
   auto const gridIndex = [&](int i, int j, int k) {
     return i + (numCells[0] + 1) * (j + (numCells[1] + 1) * k);
   };
@@ -420,6 +409,42 @@ BunnyTetMesh MakeBunnyTetMesh(real voxelSize) {
     }
   }
   return mesh;
+}
+
+BunnyTetMesh MakeBunnyTetMesh(real voxelSize) {
+  struct Ellipsoid {
+    Real3 center;
+    Real3 radii;
+  };
+  Ellipsoid const parts[] = {
+      {.center = {0_r, 0.045_r, 0_r}, .radii = {0.06_r, 0.045_r, 0.045_r}}, // body
+      {.center = {0.05_r, 0.085_r, 0_r}, .radii = {0.032_r, 0.028_r, 0.028_r}}, // head
+      {.center = {0.04_r, 0.125_r, 0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
+      {.center = {0.04_r, 0.125_r, -0.014_r}, .radii = {0.012_r, 0.035_r, 0.01_r}}, // ear
+      {.center = {-0.062_r, 0.05_r, 0_r}, .radii = {0.016_r, 0.016_r, 0.016_r}}, // tail
+      {.center = {0.035_r, 0.012_r, 0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
+      {.center = {0.035_r, 0.012_r, -0.022_r}, .radii = {0.025_r, 0.012_r, 0.014_r}}, // foot
+  };
+  auto const inside = [&](Real3 const& x) {
+    for (Ellipsoid const& part : parts) {
+      Real3 const q = x - part.center;
+      real const r = Sqr(q[0] / part.radii[0]) + Sqr(q[1] / part.radii[1]) +
+          Sqr(q[2] / part.radii[2]);
+      if (r < 1_r) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return MakeVoxelTetMesh(
+      Real3{-0.085_r, 0_r, -0.05_r},
+      Int3{
+          (int)std::ceil(0.18_r / voxelSize),
+          (int)std::ceil(0.165_r / voxelSize),
+          (int)std::ceil(0.1_r / voxelSize)},
+      voxelSize,
+      inside);
 }
 
 // Two soft bunnies with IMLS colliders: each detects contact against the other's smooth surface,
@@ -770,4 +795,196 @@ TEST_F(MochiRimlsSoftStackScene, StackComesToRest) {
   }
   EXPECT_GT(minHeight, 0.095_r);
   EXPECT_LT(minHeight, 0.107_r);
+}
+
+namespace {
+
+// Actors that collide with their own IMLS surface (see ImlsColliderParams::selfContact), on a
+// ground plane, under gravity along -y.
+class MochiRimlsSelfContactScene : public test::MochiSceneTestBase {
+ public:
+  static constexpr real kTimeStep = 0.005_r;
+
+  void SetUp() override {
+    test::MochiSceneTestBase::SetUp();
+    _scene->SetGravity(Real3{0_r, -9.81_r, 0_r});
+    RigidActorParams ground;
+    ground.name = "Ground";
+    ground.shape = _scene->GetContext()->CreatePlaneShape(Real3{0_r, 1_r, 0_r}, 0_r, ErrorAssert{});
+    ground.isStatic = true;
+    ground.colliderType = ColliderType::Plane;
+    _scene->CreateRigidActor(ground, ErrorAssert{});
+  }
+
+  void Run(real duration) {
+    int const numSteps = (int)std::lround(duration / kTimeStep);
+    for (int i = 0; i < numSteps; ++i) {
+      _scene->Step(kTimeStep);
+    }
+  }
+};
+
+// A strip of shell, flat at rest, folded in two over a bend at x = 0, its upper half above its lower
+// half, which lies on the ground. The halves are close enough that the upper one hits the lower one
+// slowly, but far enough apart at rest (at least twice the support radius away from the bend) that
+// they see each other.
+struct FoldedStrip {
+  static constexpr int kCellsX = 32;
+  static constexpr real kLength = 1_r;
+  static constexpr real kEdge = kLength / kCellsX;
+  static constexpr real kRadius = 0.5_r * kEdge;
+  static constexpr real kBendRadius = 0.025_r;
+  // Arc length of the bend, from x = 0.
+  static constexpr real kBendLength = std::numbers::pi_v<real> * kBendRadius;
+};
+
+// Sets outRest to the rest positions of the nodes, flat.
+Actor* CreateFoldedStrip(Scene* scene, bool selfContact, DynamicArray<Real3>& outRest) {
+  using S = FoldedStrip;
+  auto&& [coordinates, connectivity] = UniformSquareTriangularMeshData(
+      Int2{S::kCellsX, 4}, Real2{S::kLength, 4 * S::kEdge}, /*axis*/ 1);
+  // Along x, in the plane y = 0 (axis 1 puts the first dimension along z).
+  for (Real3& x : coordinates) {
+    x = Real3{x[2], 0_r, x[0]};
+  }
+  ShellActorParams params;
+  params.name = "Strip";
+  params.shape = scene->GetContext()->CreateTriMeshShape(
+      Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+  params.material = ShellMaterialParamsFrom3dIsotropic(1e5_r, 0.3_r, 500_r, 2e-3_r, ErrorAssert{});
+  params.pointCloudCollider.radius = S::kRadius;
+  params.pointCloudCollider.selfContact = false;
+  params.contact.penaltyCoefficient = 1e7_r;
+  params.contact.coulombFrictionCoefficient = 0.3_r;
+  Actor* strip = CreateShellActor(scene, params, ErrorAssert{});
+  EnableImlsCollider(
+      strip, ImlsColliderParams{.radius = 2.5_r * S::kEdge, .selfContact = selfContact}, ErrorAssert{});
+
+  // The fold: the half at x > 0 goes around a half circle, then back above the other half.
+  real const y0 = 1e-3_r;
+  DynamicArray<real> positions;
+  outRest.clear();
+  for (Real3 const& x : coordinates) {
+    outRest.push_back(x);
+    real const s = x[0];
+    Real3 folded = {s, y0, x[2]};
+    if (s > 0_r && s < S::kBendLength) {
+      real const angle = s / S::kBendRadius;
+      folded = {
+          S::kBendRadius * std::sin(angle),
+          y0 + S::kBendRadius * (1_r - std::cos(angle)),
+          x[2]};
+    } else if (s >= S::kBendLength) {
+      folded = {-(s - S::kBendLength), y0 + 2_r * S::kBendRadius, x[2]};
+    }
+    positions.push_back(folded[0]);
+    positions.push_back(folded[1]);
+    positions.push_back(folded[2]);
+  }
+  strip->SetNodePositionsLocal(positions, ErrorAssert{});
+  return strip;
+}
+
+// Mean height of the nodes of a strip whose rest x is in [lower, upper].
+real MeanHeight(Actor const& strip, Span<Real3 const> rest, real lower, real upper) {
+  DynamicArray<Real3> const nodes = test::GetWorldNodePositions(strip, kSpaceDim3);
+  real sum = 0_r;
+  int count = 0;
+  for (int n = 0; n < isize(nodes); ++n) {
+    if (rest[n][0] >= lower && rest[n][0] <= upper) {
+      EXPECT_TRUE(IsFinite(nodes[n][1]));
+      sum += nodes[n][1];
+      ++count;
+    }
+  }
+  return sum / (real)count;
+}
+
+} // namespace
+
+// The upper half of a folded strip falls onto its lower half and rests on it, the half thickness of
+// the strip above it (the samples of the strip are on its mid-surface, which rests on the ground).
+// Without self-contact, it falls through the lower half to the ground.
+TEST_F(MochiRimlsSelfContactScene, FoldedStripRestsOnItself) {
+  using S = FoldedStrip;
+  for (bool const selfContact : {true, false}) {
+    SCOPED_TRACE(selfContact ? "self-contact" : "no self-contact");
+    DynamicArray<Real3> rest;
+    Actor* strip = CreateFoldedStrip(_scene, selfContact, rest);
+    Run(1_r);
+    // The flat parts of the halves, away from the bend.
+    real const lowerHalf = MeanHeight(*strip, rest, -0.5_r, -0.3_r);
+    real const upperHalf = MeanHeight(*strip, rest, S::kBendLength + 0.1_r, 0.5_r);
+    EXPECT_NEAR(lowerHalf, 0_r, 0.1_r * S::kRadius);
+    if (selfContact) {
+      EXPECT_NEAR(upperHalf - lowerHalf, S::kRadius, 0.2_r * S::kRadius);
+    } else {
+      EXPECT_LT(Abs(upperHalf - lowerHalf), 0.3_r * S::kRadius);
+    }
+    _scene->DestroyActor(strip);
+  }
+}
+
+// A soft C shape, open toward +x, whose upper arm sags under gravity onto its lower arm, which lies
+// on the ground. The arms face each other across a gap wider than the exclusion distance. With
+// self-contact, the upper arm rests on the lower one; without, it sinks into it.
+TEST_F(MochiRimlsSelfContactScene, SoftArmRestsOnItself) {
+  real constexpr kVoxel = 0.025_r;
+  real constexpr kArm = 2_r * kVoxel; // Thickness of the arms
+  real constexpr kGap = 4_r * kVoxel;
+  real constexpr kBack = 3_r * kVoxel; // Length of the back of the C along x
+  real constexpr kLength = 12 * kVoxel;
+  auto const inside = [&](Real3 const& x) {
+    return x[0] < kBack || x[1] < kArm || x[1] > kArm + kGap;
+  };
+  BunnyTetMesh const mesh = MakeVoxelTetMesh(
+      Real3{0_r, 0_r, 0_r},
+      Int3{(int)std::lround(kLength / kVoxel), (int)std::lround((2_r * kArm + kGap) / kVoxel), 3},
+      kVoxel,
+      inside);
+  for (bool const selfContact : {true, false}) {
+    SCOPED_TRACE(selfContact ? "self-contact" : "no self-contact");
+    SoftActorParams params;
+    params.name = "C";
+    params.shape = _scene->GetContext()->CreateTetMeshShape(
+        Flatten(MakeConstSpan(mesh.coordinates)),
+        Flatten(MakeConstSpan(mesh.connectivity)),
+        ErrorAssert{});
+    params.material.density = 1000_r;
+    params.material.type = SoftMaterialType::NeoHookean;
+    params.material.neoHookean.poissonRatio = 0.3_r;
+    params.material.neoHookean.youngsModulus = 3e4_r;
+    params.contact.penaltyCoefficient = 1e9_r;
+    params.worldFromLocal.SetTranslation(Real3{0_r, 1e-3_r, 0_r});
+    ExperimentalSoftActorParams experimentalParams;
+    experimentalParams.colliderType = ColliderType::Sdf;
+    Actor* actor = CreateSoftActor(_scene, params, experimentalParams, ErrorAssert{});
+    EnableImlsCollider(
+        actor,
+        ImlsColliderParams{
+            .radius = 2_r * kVoxel,
+            .selfContact = selfContact,
+            .selfContactExclusionRadius = 3_r * kVoxel},
+        ErrorAssert{});
+    Run(1_r);
+    // The lowest node of the free end of the upper arm, and the top of the lower arm.
+    DynamicArray<Real3> const nodes = test::GetWorldNodePositions(*actor, kSpaceDim3);
+    real lowestUpperArm = std::numeric_limits<real>::infinity();
+    for (int n = 0; n < isize(nodes); ++n) {
+      Real3 const& x = mesh.coordinates[n];
+      EXPECT_TRUE(IsFinite(nodes[n][1]));
+      if (x[1] >= kArm + kGap && x[0] > kLength - 3_r * kVoxel) {
+        lowestUpperArm = Min(lowestUpperArm, nodes[n][1]);
+      }
+    }
+    real const lowerArmTop = 1e-3_r + kArm;
+    if (selfContact) {
+      // Within the penetration that the penalty allows, and touching.
+      EXPECT_GT(lowestUpperArm, lowerArmTop - 0.2_r * kVoxel);
+      EXPECT_LT(lowestUpperArm, lowerArmTop + 0.2_r * kVoxel);
+    } else {
+      EXPECT_LT(lowestUpperArm, lowerArmTop - 0.5_r * kVoxel);
+    }
+    _scene->DestroyActor(actor);
+  }
 }

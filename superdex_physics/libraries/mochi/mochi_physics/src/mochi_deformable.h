@@ -89,6 +89,10 @@ void SetupActiveCollisionNormals(
     int sample,
     ColumnVectorView<real const> nodeValues);
 
+// The position at rest, at zero displacement, of a contact sample of a soft actor or a shell without
+// contact skin, in its local frame.
+[[nodiscard]] Real3 ContactSampleRestPosition(entt::registry const& reg, entt::entity e, int sample);
+
 // Adds to outNodeValues the transpose of InterpolateAtContactSample applied to value: the gradient
 // wrt the node values of the dot product of value with the interpolated field.
 void AddAtContactSample(

@@ -828,6 +828,14 @@ static void QueryRimls(
       }
     }
   }
+  // With self-contact, the rest positions of the samples, which leave out their own neighborhood.
+  DynamicArray<Real3> selfRestPositions;
+  if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
+    selfRestPositions.resize_noinit(numPoints);
+    for (int i = 0; i < numPoints; ++i) {
+      selfRestPositions[i] = deformable::ContactSampleRestPosition(reg, colliding, sampleOf(i));
+    }
+  }
   // With explicit normals, friction acts in the plane of the stage-start normal of the collider,
   // unless the pair takes the normal of the colliding actor (see ComputeBatchDissipationNormal).
   bool slipOnStageStartNormal = false;
@@ -859,7 +867,8 @@ static void QueryRimls(
       MakeConstSpan(materialPositions),
       rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
       captured,
-      slipOnStageStartNormal);
+      slipOnStageStartNormal,
+      MakeConstSpan(selfRestPositions));
   if constexpr (kTimeStep == TimeStep::Current) {
     if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
       CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
@@ -1117,6 +1126,7 @@ static void QueryPointCloudPointsOnly(
 static void QueryRimlsPointsOnly(
     entt::registry const& reg,
     entt::entity collider,
+    entt::entity colliding,
     TransformRT const& /* worldFromColliding */,
     TransformRT const& worldFromCollidingStageStart,
     TransformRT const& /* worldFromCollider */,
@@ -1142,13 +1152,21 @@ static void QueryRimlsPointsOnly(
     positionsBuffer.push_back(samplesStageStart[i]);
   }
   auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  // With self-contact, the rest positions of the samples, which leave out their own neighborhood.
+  DynamicArray<Real3> selfRestPositions;
+  if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
+    selfRestPositions.resize_noinit(sampleIndices.size());
+    for (int i = 0; i < isize(sampleIndices); ++i) {
+      selfRestPositions[i] = deformable::ContactSampleRestPosition(reg, colliding, sampleIndices[i]);
+    }
+  }
   SdfInfo sdfUnused;
   bool isSdfGradUnitaryUnused{};
   QueryRimlsCollider(
       rimlsCollider,
       reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(collider).value,
       GetRimlsThickness(reg, collider, rimlsCollider),
-      /*selfContact=*/false,
+      /*selfContact=*/colliding == collider,
       worldFromCollidingStageStart,
       worldFromColliderStageStart,
       MakeConstSpan(positionsBuffer),
@@ -1162,7 +1180,12 @@ static void QueryRimlsPointsOnly(
       /*outNDofs=*/nullptr,
       /*outColliderIntegrationWeights=*/nullptr,
       /*outJacColliderFromWorld=*/nullptr,
-      /*outJacWorldFromDofsWide=*/nullptr);
+      /*outJacWorldFromDofsWide=*/nullptr,
+      /*materialPositions=*/{},
+      /*frozenContacts=*/{},
+      /*outCaptured=*/{},
+      /*slipOnStageStartNormal=*/false,
+      MakeConstSpan(selfRestPositions));
   // Every contact has a position: the caller only reads outIndices for queries that miss some.
   outIndices.clear();
 }
@@ -1173,11 +1196,8 @@ static void QueryRimlsPointsOnly(
 */
 static auto GetQueryFuncForPointsOnly(entt::registry const& reg, entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
-  // RIMLS surfaces, MappedSdfCollider and point-cloud colliders use their own queries. Other
-  // colliders are rigid and just use a transform function.
-  if (reg.all_of<CRimlsCollider>(collider)) {
-    return &QueryRimlsPointsOnly;
-  }
+  // MappedSdfCollider and point-cloud colliders use their own queries (and RIMLS surfaces, see
+  // QueryRimlsPointsOnly). Other colliders are rigid and just use a transform function.
   if (colliderType == ColliderType::PointCloud) {
     return &QueryPointCloudPointsOnly;
   }
@@ -1619,6 +1639,23 @@ static void EvalStageStartContactWithSingleCollider(
 
     MOCHI_ASSERT_VERBOSE(
         isSdfGradUnitary == outResult.isSdfGradUnitary, "Inconsistent isSdfGradUnitary flags");
+  } else if (reg.all_of<CRimlsCollider>(collider)) {
+    QueryRimlsPointsOnly(
+        reg,
+        collider,
+        colliding,
+        worldFromColliding,
+        worldFromCollidingStageStart,
+        worldFromCollider,
+        worldFromColliderStageStart,
+        contactSamples.positions,
+        contactSamplesStageStart.positions,
+        outResult.sampleIndices,
+        outResult.colliderFeatureIndices,
+        outResult.posColliding,
+        outResult.culledPositionsBuffer,
+        outIndices,
+        outResult.posCollidingStageStart);
   } else {
     auto queryFunc = GetQueryFuncForPointsOnly(reg, collider);
     queryFunc(
@@ -5871,6 +5908,20 @@ void mochi::contact::UpdateConservativePotentialColliders(entt::registry& reg) {
                 potentialColliders.emplace_back(colliderEntity);
               }
             });
+      });
+
+  // Actors whose RIMLS surface has self-contact collide with themselves. Shells with point-cloud
+  // self-contact are already their own potential colliders.
+  reg.view<CRimlsCollider const, TagUseContact const, CContactLayer const>().each(
+      [&](entt::entity e, CRimlsCollider const& rimls, CContactLayer const& layer) {
+        if (rimls.selfExclusionRadius <= 0_r || reg.all_of<TagStaticActor>(e) ||
+            !contactTable.IsContactEnabled(e, e, layer.id, layer.id)) {
+          return;
+        }
+        auto& colliders = syncColliders.get(e);
+        if (std::ranges::find(colliders, e) == colliders.end()) {
+          colliders.emplace_back(e);
+        }
       });
 
   FlagPotentialSyncColliders(reg);

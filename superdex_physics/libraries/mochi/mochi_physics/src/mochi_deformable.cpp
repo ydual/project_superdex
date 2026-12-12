@@ -312,6 +312,29 @@ static void ForEachContactSampleNode(
   }
 }
 
+Real3 deformable::ContactSampleRestPosition(entt::registry const& reg, entt::entity e, int sample) {
+  MOCHI_ASSERT_VERBOSE(
+      !reg.any_of<TagUseDeformableContactSkin>(e),
+      "Contact skins do not interpolate the samples from the nodes.");
+  Real3 position = {};
+  auto const visit = [&](auto const& femDisc) {
+    femDisc.Visit([&](auto const& discretizationImpl) {
+      using DiscretizationImplT = std::decay_t<decltype(discretizationImpl)>;
+      static int constexpr kNumQuads = DiscretizationImplT::kNumQuads;
+      // The samples add the displacements to the reference samples (see
+      // InterpolateCollisionSamples).
+      position = ToReal3(
+          ToSimd(discretizationImpl.femElements[sample / kNumQuads].mapEvaluated[sample % kNumQuads]));
+    });
+  };
+  if (auto const* femDisc = reg.try_get<CFemBoundaryDiscretization const>(e)) {
+    visit(*femDisc);
+  } else {
+    visit(reg.get<CFemSurfaceDiscretization const>(e));
+  }
+  return position;
+}
+
 Real3 deformable::InterpolateAtContactSample(
     entt::registry const& reg,
     entt::entity e,

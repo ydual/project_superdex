@@ -359,6 +359,24 @@ TEST_F(ShellGradient, RejectsElastoPlasticFrictionOnDynamicRigidBody) {
   _scene->ReleaseState(post);
 }
 
+// Back-propagation through IMLS self-contact is not supported.
+TEST_F(ShellGradient, RejectsImlsSelfContact) {
+  real constexpr kEdge = kSize / kCells;
+  Actor* sheet = CreateSheet(1_r);
+  EnableImlsCollider(
+      sheet, ImlsColliderParams{.radius = 2.5_r * kEdge, .selfContact = true}, test::ExpectOK{});
+  MakeDifferentiable();
+  StateHandle const pre = _scene->CaptureState(test::ExpectOK{});
+  _scene->Step(kDt);
+  StateHandle const post = _scene->CaptureState(test::ExpectOK{});
+  PrepareBackPropagate(_scene, post, pre, test::ExpectOK{});
+  Error error;
+  BackPropagate(_scene, error);
+  EXPECT_FALSE(error.IsOK());
+  _scene->ReleaseState(pre);
+  _scene->ReleaseState(post);
+}
+
 // Recentering moves the local frame by the displacement of a pivot node, which back-propagation
 // does not account for.
 TEST_F(ShellGradient, RejectsRecentering) {

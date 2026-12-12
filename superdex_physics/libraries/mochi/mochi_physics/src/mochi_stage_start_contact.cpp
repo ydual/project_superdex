@@ -151,8 +151,12 @@ static void TransformToColliderSpaceRimls(
     Vec4r const collidingSamplePos = ToSimd(samples.positions[sampleIdx], 1_r);
     Real3 const x = ToReal3(DotVecMat4x4(collidingSamplePos, colliderFromCollidingT));
     // The stage-start contact had a material point, from the same stage-start data.
-    bool const found =
-        rimlsCollider.MaterialPoint(frameStageStart(sampleIdx), pointVertices, pointWeights);
+    Real3 restPosition;
+    bool const found = rimlsCollider.MaterialPoint(
+        frameStageStart(sampleIdx),
+        pointVertices,
+        pointWeights,
+        GetRimlsSelfRestPosition(reg, colliding, collider, sampleIdx, restPosition));
     MOCHI_ASSERT_VERBOSE(found, "A stage-start contact must have a material point.");
     outPos[i] = found ? x -
             rimlsCollider.MaterialPointPosition(

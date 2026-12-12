@@ -29,6 +29,7 @@
 #include <mochi_core/utils/vmatrix.h>
 #include <mochi_physics/mochi_physics_experimental.h>
 
+#include <algorithm>
 #include <functional>
 
 namespace mochi {
@@ -58,7 +59,11 @@ namespace mochi {
  * @note mesh and hashTable are scratch state, overwritten with the vertices of the state being
  * evaluated (see UpdateRimlsCollider), like CSpatialHashTable. meshStageStart and
  * hashTableStageStart likewise hold the stage-start vertices.
- * @note Limitations: no self-contact (a self pair yields no contacts), and a sample deeper than the
+ * With self-contact (selfExclusionRadius > 0), the samples of the actor collide with its own
+ * surface, but for the vertices near them at rest (see ExcludeSelfNeighborhood), which every
+ * evaluation of the surface for them leaves out.
+ *
+ * @note Limitations: self-contact is not differentiable, and a sample deeper than the
  * support radius below a one-sided surface finds no vertices and so no contact. A sample with no
  * vertex in its support at its stage-start position, which moved farther than the support radius in
  * a step, has no material point and so no contact.
@@ -153,13 +158,33 @@ struct CRimlsCollider : NoCopy {
   bool MaterialPoint(
       Real3 const& positionStageStart,
       DynamicArray<int>& outVertices,
-      DynamicArray<real>& outWeights) const;
+      DynamicArray<real>& outWeights,
+      Real3 const* selfRestPosition = nullptr) const;
 
   /// @brief Like @ref MaterialPoint, on the surface of the state that mesh holds.
   bool MaterialPointOnScratch(
       Real3 const& position,
       DynamicArray<int>& outVertices,
-      DynamicArray<real>& outWeights) const;
+      DynamicArray<real>& outWeights,
+      Real3 const* selfRestPosition = nullptr) const;
+
+  // With self-contact, the distance at rest within which a sample of the actor does not see its own
+  // surface (see ImlsColliderParams::selfContact), and 0 without.
+  real selfExclusionRadius = 0_r;
+
+  /// @brief Removes from candidates, the vertices near a sample of the actor itself, the vertices
+  /// within selfExclusionRadius of the rest position of the sample. Does nothing if
+  /// selfRestPosition is null, for samples of other actors.
+  void ExcludeSelfNeighborhood(DynamicArray<int>& candidates, Real3 const* selfRestPosition) const {
+    if (!selfRestPosition) {
+      return;
+    }
+    real const radiusSq = selfExclusionRadius * selfExclusionRadius;
+    auto const kept = std::ranges::remove_if(candidates, [&](int vertex) {
+      return NormSqr(referencePositions[vertex] - *selfRestPosition) < radiusSq;
+    });
+    candidates.resize(isize(candidates) - isize(kept));
+  }
 
   /**
    * @param[in] vertexNodesIn Node of each vertex, or empty if vertex i is node i.
@@ -239,6 +264,11 @@ void UpdateRimlsColliderStageStart(
  * rimls::RimlsMesh::EvaluateContact): the forces of friction then map to the vertices as the
  * gradient of its energy. It requires materialPositions.
  *
+ * With selfContact, the points are samples of the collider itself, which collide with it only with
+ * self-contact (see CRimlsCollider::selfExclusionRadius), given selfRestPositions, their rest
+ * positions in the collider's frame, 1-to-1 with the points: each evaluation of the surface for a
+ * point leaves out the vertices near it at rest. Without them, a self pair yields no contacts.
+ *
  * With non-empty frozenContacts, 1-to-1 with the points, it detects the contacts of the points with
  * a nonzero entry only, whatever their distance. With non-null outCaptured, 1-to-1 with the points,
  * it sets the entries of the points it detects to 1.
@@ -269,7 +299,8 @@ void QueryRimlsCollider(
     Span<Real3 const> materialPositions = {},
     Span<int const> frozenContacts = {},
     Span<int> outCaptured = {},
-    bool slipOnStageStartNormal = false);
+    bool slipOnStageStartNormal = false,
+    Span<Real3 const> selfRestPositions = {});
 
 /// @brief Maps the contact samples of a colliding actor to the frame of a collider, at a time step.
 struct RimlsSampleFrame {
@@ -286,6 +317,16 @@ struct RimlsSampleFrame {
 template <TimeStep kTimeStep>
 [[nodiscard]] RimlsSampleFrame
 GetRimlsSampleFrame(entt::registry const& reg, entt::entity colliding, entt::entity collider);
+
+/// @brief For a sample of an actor colliding with its own RIMLS surface with self-contact (see
+/// CRimlsCollider::selfExclusionRadius), sets outRestPosition to the rest position of the sample in
+/// the actor's frame and returns it, for CRimlsCollider::ExcludeSelfNeighborhood; null otherwise.
+[[nodiscard]] Real3 const* GetRimlsSelfRestPosition(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    Real3& outRestPosition);
 
 /**
  * @brief Freezes the contacts of the given actors with RIMLS surfaces (see CRimlsCollider::frozen)

@@ -41,6 +41,7 @@
 #include "mochi_joint_friction.h"
 #include "mochi_query.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_scene_debugger.h"
 #include "mochi_shape.h"
@@ -1590,6 +1591,13 @@ void SceneImpl::BackPropagate(Error& error) {
         "Back-propagation through the elasto-plastic friction of shell and soft actors is only "
         "supported on IMLS colliders and static colliders, without contact skin. Set "
         "ContactParams::preferElastoPlasticFriction = false on the actor.");
+    MOCHI_ERROR_RETURN(error);
+    auto const* rimls = _registry.try_get<CRimlsCollider const>(e);
+    MOCHI_ERROR_IF(
+        rimls && rimls->selfExclusionRadius > 0_r,
+        error,
+        "Back-propagation through IMLS self-contact is not supported. Set "
+        "ImlsColliderParams::selfContact = false.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
         !isDeformable && UsesRimlsFrictionAnchors(_registry, e),
