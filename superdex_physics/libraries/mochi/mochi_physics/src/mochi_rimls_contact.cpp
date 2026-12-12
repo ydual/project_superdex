@@ -192,7 +192,8 @@ void QueryRimlsCollider(
     WideColliderJacDofs* outJacWorldFromDofsWide,
     Span<Real3 const> materialPositions,
     Span<int const> frozenContacts,
-    Span<int> outCaptured) {
+    Span<int> outCaptured,
+    bool slipOnStageStartNormal) {
   MOCHI_PROFILE_SCOPE();
   int const numPoints = isize(positionsInColliding);
   MOCHI_ASSERT_VERBOSE(materialPositions.empty() || isize(materialPositions) == numPoints);
@@ -276,6 +277,7 @@ void QueryRimlsCollider(
   if (!selfContact) {
     Span<Real3 const> const vertexPositions = collider.mesh.Positions();
     DynamicArray<int> candidates;
+    DynamicArray<int> stageStartCandidates;
     DynamicArray<int> vertexIndices;
     DynamicArray<NdArray<real, 3, 3>> vertexJacs;
     DynamicArray<int> rowInds;
@@ -296,6 +298,25 @@ void QueryRimlsCollider(
       // The hash table visits bins in an order that depends on the query cell.
       std::sort(candidates.begin(), candidates.end());
 
+      // The normal of the slip: that of the stage-start surface at the stage-start position.
+      Real3 slipNormal;
+      bool hasSlipNormal = false;
+      if (slipOnStageStartNormal && !materialPositions.empty()) {
+        Real3 const& x0 = materialPositions[i];
+        stageStartCandidates.clear();
+        collider.hashTableStageStart.IteratePointsNearPosition(
+            x0, [&](int vertexIndex) { stageStartCandidates.push_back(vertexIndex); });
+        std::sort(stageStartCandidates.begin(), stageStartCandidates.end());
+        real distanceStageStart = 0_r;
+        hasSlipNormal = !stageStartCandidates.empty() &&
+            collider.meshStageStart.Evaluate(
+                x0,
+                MakeConstSpan(stageStartCandidates),
+                collider.params,
+                distanceStageStart,
+                slipNormal);
+      }
+
       real distance = 0_r;
       Real3 grad;
       if (!collider.mesh.EvaluateContact(
@@ -307,7 +328,8 @@ void QueryRimlsCollider(
               distance,
               grad,
               vertexIndices,
-              vertexJacs)) {
+              vertexJacs,
+              hasSlipNormal ? &slipNormal : nullptr)) {
         continue;
       }
 

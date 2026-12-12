@@ -286,8 +286,9 @@ TEST_F(ShellGradient, FrictionStopsSheetOnImlsSheet) {
 // The loss is smooth in theta over long rollouts, whether the small sheet sticks or slides then
 // stops: the contacts are attached to blends of vertices that move smoothly, so finite differences
 // of several steps agree with the gradient. With contacts attached to their nearest vertex, which
-// switches between nearby vertices, they disagreed by orders of magnitude after 20 steps. The
-// finite differences of the sliding case scatter by a few 1e-3, like those of PushOnGround.
+// switches between nearby vertices, they disagreed by orders of magnitude after 20 steps. In the
+// sliding case, the finite differences agree with the gradient to a few 1e-5 at steps of 1e-3 and
+// 1e-4, and scatter by about 1e-2 at 1e-5, where the solver tolerance dominates them.
 TEST_F(ShellGradient, PushOnImlsSheetIsSmooth) {
   auto [top, rollout] = SetUpPushOnImlsSheet();
   rollout.numSteps = 30;
@@ -296,8 +297,10 @@ TEST_F(ShellGradient, PushOnImlsSheetIsSmooth) {
   for (real const fdStep : {1e-3_r, 1e-4_r, 1e-5_r}) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
     ExpectMatch(Run(top, rollout, {0.3_r}, fdStep), 1e-3_r);
+  }
+  for (real const fdStep : {1e-3_r, 1e-4_r}) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
-    ExpectMatch(Run(top, rollout, {1.5_r}, fdStep), 1e-2_r);
+    ExpectMatch(Run(top, rollout, {1.5_r}, fdStep), 1e-3_r);
   }
 }
 

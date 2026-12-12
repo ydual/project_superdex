@@ -828,6 +828,15 @@ static void QueryRimls(
       }
     }
   }
+  // With explicit normals, friction acts in the plane of the stage-start normal of the collider,
+  // unless the pair takes the normal of the colliding actor (see ComputeBatchDissipationNormal).
+  bool slipOnStageStartNormal = false;
+  if constexpr (kTimeStep == TimeStep::Current) {
+    slipOnStageStartNormal = !materialPositions.empty() &&
+        reg.ctx<CSimulationParams const>().experimentalEval.explicitNormals &&
+        (GetContactPairParams(reg, colliding, collider).frictionWithColliderNormal ||
+         !ValidCollidingNormals(reg, colliding));
+  }
   QueryRimlsCollider(
       rimlsCollider,
       reg.get<CFinalDisplacementRef<kTimeStep> const>(collider).value,
@@ -849,7 +858,8 @@ static void QueryRimls(
       outDofsJacWide,
       MakeConstSpan(materialPositions),
       rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
-      captured);
+      captured,
+      slipOnStageStartNormal);
   if constexpr (kTimeStep == TimeStep::Current) {
     if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
       CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);

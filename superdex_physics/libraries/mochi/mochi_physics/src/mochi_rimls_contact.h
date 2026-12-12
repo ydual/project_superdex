@@ -233,6 +233,12 @@ void UpdateRimlsColliderStageStart(
  * CRimlsCollider::MaterialPoint), given in materialPositions, 1-to-1 with the points, or the point
  * itself if empty, for queries at the stage start.
  *
+ * With slipOnStageStartNormal, for friction in the plane of the stage-start normal (explicit
+ * normals), the Jacobians of the contacts move their material points with the blend of the vertices
+ * in that plane, the normal of the stage-start surface at the stage-start position of the point (see
+ * rimls::RimlsMesh::EvaluateContact): the forces of friction then map to the vertices as the
+ * gradient of its energy. It requires materialPositions.
+ *
  * With non-empty frozenContacts, 1-to-1 with the points, it detects the contacts of the points with
  * a nonzero entry only, whatever their distance. With non-null outCaptured, 1-to-1 with the points,
  * it sets the entries of the points it detects to 1.
@@ -262,7 +268,8 @@ void QueryRimlsCollider(
     WideColliderJacDofs* outJacWorldFromDofsWide,
     Span<Real3 const> materialPositions = {},
     Span<int const> frozenContacts = {},
-    Span<int> outCaptured = {});
+    Span<int> outCaptured = {},
+    bool slipOnStageStartNormal = false);
 
 /// @brief Maps the contact samples of a colliding actor to the frame of a collider, at a time step.
 struct RimlsSampleFrame {

@@ -411,53 +411,68 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
   DynamicArray<int> twoVertices = {std::min(inside, outside), std::max(inside, outside)};
   DynamicArray<real> twoWeights = {0.25_r, 0.75_r};
 
+  // Normals of the slip: none (ĝ), one tilted from ĝ, and one nearly perpendicular to it, which
+  // falls back to ĝ below 1e-3. The tangent t is perpendicular to the normal in effect.
   Real3 const gHat = Normalize(grad);
-  Real3 const t = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
-  for (auto const& [pointVertices, pointWeights] :
-       {std::pair{&nearVertices, &nearWeights}, std::pair{&twoVertices, &twoWeights}}) {
-    real dContact = 0_r;
-    Real3 gradContact;
-    DynamicArray<int> indices;
-    DynamicArray<NdArray<real, 3, 3>> jacs;
-    ASSERT_TRUE(mesh.EvaluateContact(
-        x,
-        MakeConstSpan(candidates),
-        params,
-        MakeConstSpan(*pointVertices),
-        MakeConstSpan(*pointWeights),
-        dContact,
-        gradContact,
-        indices,
-        jacs));
-    EXPECT_EQ(d, dContact);
-    ExpectNear3(grad, gradContact, 0_r, "grad");
-    ASSERT_EQ(indices.size(), jacs.size());
-    EXPECT_TRUE(std::is_sorted(indices.begin(), indices.end()));
-    EXPECT_TRUE(std::adjacent_find(indices.begin(), indices.end()) == indices.end());
+  Real3 const side = Normalize(Cross(gHat, Real3{1_r, 0_r, 0_r}));
+  Real3 const tilted = -0.8_r * gHat + 0.6_r * side;
+  Real3 const nearlyPerpendicular = 1e-4_r * gHat + side;
+  struct SlipCase {
+    Real3 const* slipNormal;
+    Real3 normal;
+  };
+  for (auto const& [slipNormal, normal] :
+       {SlipCase{nullptr, gHat},
+        SlipCase{&tilted, Normalize(tilted)},
+        SlipCase{&nearlyPerpendicular, gHat}}) {
+    Real3 const t = Normalize(Cross(normal, Real3{0_r, 0.3_r, 1_r}));
+    for (auto const& [pointVertices, pointWeights] :
+         {std::pair{&nearVertices, &nearWeights}, std::pair{&twoVertices, &twoWeights}}) {
+      real dContact = 0_r;
+      Real3 gradContact;
+      DynamicArray<int> indices;
+      DynamicArray<NdArray<real, 3, 3>> jacs;
+      ASSERT_TRUE(mesh.EvaluateContact(
+          x,
+          MakeConstSpan(candidates),
+          params,
+          MakeConstSpan(*pointVertices),
+          MakeConstSpan(*pointWeights),
+          dContact,
+          gradContact,
+          indices,
+          jacs,
+          slipNormal));
+      EXPECT_EQ(d, dContact);
+      ExpectNear3(grad, gradContact, 0_r, "grad");
+      ASSERT_EQ(indices.size(), jacs.size());
+      EXPECT_TRUE(std::is_sorted(indices.begin(), indices.end()));
+      EXPECT_TRUE(std::adjacent_find(indices.begin(), indices.end()) == indices.end());
 
-    // -gᵀ M_j = ∂d/∂p_j, tᵀ M_j = w_j t for a tangent t, and Σ_j M_j = I.
-    NdArray<real, 3, 3> sum = {};
-    for (size_t i = 0; i < indices.size(); ++i) {
-      auto const inGrad = std::lower_bound(gradIndices.begin(), gradIndices.end(), indices[i]);
-      bool const hasGrad = inGrad != gradIndices.end() && *inGrad == indices[i];
-      auto const inPoint =
-          std::lower_bound(pointVertices->begin(), pointVertices->end(), indices[i]);
-      bool const hasWeight = inPoint != pointVertices->end() && *inPoint == indices[i];
-      EXPECT_TRUE(hasGrad || hasWeight);
-      Real3 gTM, tTM;
-      for (int c = 0; c < 3; ++c) {
-        gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
-        tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
+      // -gᵀ M_j = ∂d/∂p_j, tᵀ M_j = w_j t for a tangent t ⊥ n, and Σ_j M_j = I.
+      NdArray<real, 3, 3> sum = {};
+      for (size_t i = 0; i < indices.size(); ++i) {
+        auto const inGrad = std::lower_bound(gradIndices.begin(), gradIndices.end(), indices[i]);
+        bool const hasGrad = inGrad != gradIndices.end() && *inGrad == indices[i];
+        auto const inPoint =
+            std::lower_bound(pointVertices->begin(), pointVertices->end(), indices[i]);
+        bool const hasWeight = inPoint != pointVertices->end() && *inPoint == indices[i];
+        EXPECT_TRUE(hasGrad || hasWeight);
+        Real3 gTM, tTM;
+        for (int c = 0; c < 3; ++c) {
+          gTM[c] = -(grad[0] * jacs[i][0][c] + grad[1] * jacs[i][1][c] + grad[2] * jacs[i][2][c]);
+          tTM[c] = t[0] * jacs[i][0][c] + t[1] * jacs[i][1][c] + t[2] * jacs[i][2][c];
+        }
+        ExpectNear3(
+            hasGrad ? vertexGrads[inGrad - gradIndices.begin()] : Real3{}, gTM, 1e-4_r, "normal");
+        real const w = hasWeight ? (*pointWeights)[inPoint - pointVertices->begin()] : 0_r;
+        ExpectNear3(w * t, tTM, 1e-4_r, "tangential");
+        sum += jacs[i];
       }
-      ExpectNear3(
-          hasGrad ? vertexGrads[inGrad - gradIndices.begin()] : Real3{}, gTM, 1e-4_r, "normal");
-      real const w = hasWeight ? (*pointWeights)[inPoint - pointVertices->begin()] : 0_r;
-      ExpectNear3(w * t, tTM, 1e-4_r, "tangential");
-      sum += jacs[i];
-    }
-    for (int r = 0; r < 3; ++r) {
-      for (int c = 0; c < 3; ++c) {
-        EXPECT_NEAR(sum[r][c], r == c ? 1_r : 0_r, 1e-4_r);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          EXPECT_NEAR(sum[r][c], r == c ? 1_r : 0_r, 1e-4_r);
+        }
       }
     }
   }

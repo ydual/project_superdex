@@ -195,12 +195,23 @@ class RimlsMesh {
    * The matrices sum to the identity, so a rigid translation of the mesh moves the material point
    * with it.
    *
+   * Friction may act in the plane of another normal n, such as that of the surface at the start of
+   * a time step. Then the material point moves with the blend of the vertices in that plane, and
+   * the normal part is along n instead:
+   *
+   *   M_j = w_j (I - n gᵀ / (n·g)) - n (∂d/∂p_j)ᵀ / (n·g),
+   *
+   * so that Σ_j M_jᵀ f = Σ_j w_j f for a force f ⊥ n, the exact gradient of a friction potential
+   * of the blended slip, while the distance changes as above. The matrices still sum to the
+   * identity. Where n is nearly perpendicular to ĝ (|n̂·ĝ| below 1e-3), ĝ is used instead.
+   *
    * @param[in] pointVertices Vertices of the material point, sorted and unique. They need not be
    * in the support of x.
    * @param[in] pointWeights Their weights, 1-to-1, which sum to one.
    * @param[out] outVertexIndices Vertices the contact depends on, sorted and unique: those of the
    * distance and of the material point.
    * @param[out] outVertexJacs M_j of each vertex in outVertexIndices, 1-to-1, row-major.
+   * @param[in] slipNormal Optional: the normal n of the plane of the slip, or nullptr for ĝ.
    *
    * @return False if no candidate is within the support radius of x, or the gradient vanishes.
    */
@@ -213,7 +224,8 @@ class RimlsMesh {
       real& outDistance,
       Real3& outGradX,
       DynamicArray<int>& outVertexIndices,
-      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const;
+      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+      Real3 const* slipNormal = nullptr) const;
 
  private:
   // Recomputes the normal of a vertex from the positions.

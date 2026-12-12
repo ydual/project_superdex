@@ -331,7 +331,8 @@ bool RimlsMesh::EvaluateContact(
     real& outDistance,
     Real3& outGradX,
     DynamicArray<int>& outVertexIndices,
-    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs) const {
+    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+    Real3 const* slipNormal) const {
   MOCHI_ASSERT(
       pointVertices.size() == pointWeights.size() && !pointVertices.empty(),
       "The material point needs vertices and their weights.");
@@ -348,6 +349,21 @@ bool RimlsMesh::EvaluateContact(
     return false;
   }
   D3 const gHat = g / gNorm;
+  // Normal n of the slip and 1 / (n·g): ĝ and 1 / |g| by default.
+  D3 n = gHat;
+  double invNDotG = 1.0 / gNorm;
+  if (slipNormal) {
+    D3 const given = ToD(*slipNormal);
+    double const givenNorm = Norm(given);
+    if (givenNorm > 0.0) {
+      D3 const nHat = given / givenNorm;
+      double const alignment = Dot(nHat, gHat);
+      if (std::abs(alignment) >= 0.001) {
+        n = nHat;
+        invNDotG = 1.0 / (alignment * gNorm);
+      }
+    }
+  }
 
   // Merge the sorted vertices of the distance and of the material point.
   size_t a = 0;
@@ -358,13 +374,14 @@ bool RimlsMesh::EvaluateContact(
     bool const takeB = b < pointVertices.size() &&
         (a == gradIndices.size() || pointVertices[b] <= gradIndices[a]);
     MOCHI_ASSERT_VERBOSE(!takeB || (pointVertices[b] >= 0 && pointVertices[b] < NumVertices()));
-    // Normal part -ĝ (∂d/∂p_j)ᵀ / |g|, and tangential part w_j (I - ĝ ĝᵀ).
-    D3 const row = takeA ? ToD(vertexGrads[a]) / gNorm : D3{};
+    // Normal part -n (∂d/∂p_j)ᵀ / (n·g), and tangential part w_j (I - n gᵀ / (n·g)).
+    D3 const row = takeA ? ToD(vertexGrads[a]) * invNDotG : D3{};
     double const w = takeB ? double(pointWeights[b]) : 0.0;
     NdArray<real, 3, 3> jac;
     for (int r = 0; r < 3; ++r) {
       for (int c = 0; c < 3; ++c) {
-        jac[r][c] = real(-gHat[r] * row[c] + w * ((r == c ? 1.0 : 0.0) - gHat[r] * gHat[c]));
+        jac[r][c] =
+            real(-n[r] * row[c] + w * ((r == c ? 1.0 : 0.0) - n[r] * g[c] * invNDotG));
       }
     }
     outVertexIndices.push_back(takeA ? gradIndices[a] : pointVertices[b]);
