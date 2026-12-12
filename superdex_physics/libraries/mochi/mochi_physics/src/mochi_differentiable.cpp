@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <variant>
 
 using namespace mochi;
@@ -290,9 +291,38 @@ static void KrylovSolveZ(
   // matrix (e.g., by the forward solve), and later solves use the same approxHessian.
   bool hasOperatorChanged = true;
 
+  // The direct inner solver factors hat(dres) with LDLt, sparse for the condensed block-sparse
+  // matrix, at the first application. The factorization lasts while the operator is unchanged, so
+  // every outer iteration of this step reuses it. hat(dres) is positive semi-definite, so the
+  // factorization needs no pivoting; if it still meets a zero or non-finite pivot, the iterative
+  // inner solver takes over, from that first application.
+  std::optional<LinearSolver<real>> directLinearSolver;
+  if (backpropParams.useDirectInnerSolver) {
+    KrylovSolverParams directParams = innerLParams;
+    directParams.solverType = LinearSolverType::LDLT;
+    directParams.preconditionerType = PreconditionerType::None;
+    directLinearSolver.emplace(directParams);
+  }
+
   // Create callable preconditioner: solves hat(dres) * z = r using the inner linear solver
   auto precOp = [&](ColumnVectorView<real const> in, ColumnVectorView<real> out) {
     out.SetZero();
+    if (directLinearSolver) {
+      bool const factorize = hasOperatorChanged;
+      auto const status = directLinearSolver->Solve(
+          problemForward.GetDResidual(), in, out, factorize, InitialGuessHint::Zero);
+      if (IsConverged(status.convergence)) {
+        hasOperatorChanged = false;
+        return;
+      }
+      if (backpropParams.verbosity >= VerbosityLevel::Warning) {
+        MOCHI_LOG_WARNING(
+            "The LDLt factorization of the approximate Hessian failed. Using the iterative inner "
+            "solver.");
+      }
+      directLinearSolver.reset();
+      out.SetZero();
+    }
     precLinearSolver.Solve(approxHessian, in, out, hasOperatorChanged, InitialGuessHint::Zero);
     hasOperatorChanged = false;
   };

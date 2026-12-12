@@ -657,7 +657,6 @@ static bool ComputeRimlsStageStartJacobian(
 // Sets the stage-start derivatives of the frozen contacts of a surface.
 static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e) {
   auto& collider = reg.get<CRimlsCollider>(e);
-  rimls::RimlsMesh scratch = collider.meshStageStart;
   for (auto& contacts : collider.frozenContacts) {
     contacts.stageStartJacobians.clear();
     contacts.stageStartJacobianIndices.clear();
@@ -683,14 +682,38 @@ static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e)
         reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::StageStart>>(contacts.colliding));
     RimlsSampleFrame const frame =
         GetRimlsSampleFrame<TimeStep::StageStart>(reg, contacts.colliding, e);
+    DynamicArray<int> samples;
     for (int sample = 0; sample < isize(contacts.inContact); ++sample) {
-      if (needed[sample] == 0) {
-        continue;
+      if (needed[sample] != 0) {
+        samples.push_back(sample);
       }
-      RimlsStageStartJacobian jacobian;
-      if (ComputeRimlsStageStartJacobian(collider, scratch, frame(sample), jacobian)) {
-        contacts.stageStartJacobianIndices[sample] = isize(contacts.stageStartJacobians);
-        contacts.stageStartJacobians.push_back(std::move(jacobian));
+    }
+    // The samples are independent: each task moves the vertices of its own copy of the surface.
+    int const numSamples = isize(samples);
+    DynamicArray<RimlsStageStartJacobian> jacobians;
+    jacobians.resize(numSamples);
+    DynamicArray<int> computed;
+    computed.resize(numSamples, 0);
+    constexpr int kSamplesPerTask = 16;
+    ParallelForRange(
+        "ComputeRimlsStageStartJacobians",
+        0,
+        numSamples,
+        kSamplesPerTask,
+        kSamplesPerTask,
+        [&](int begin, int end) {
+          rimls::RimlsMesh scratch = collider.meshStageStart;
+          for (int i = begin; i < end; ++i) {
+            computed[i] =
+                ComputeRimlsStageStartJacobian(collider, scratch, frame(samples[i]), jacobians[i])
+                ? 1
+                : 0;
+          }
+        });
+    for (int i = 0; i < numSamples; ++i) {
+      if (computed[i] != 0) {
+        contacts.stageStartJacobianIndices[samples[i]] = isize(contacts.stageStartJacobians);
+        contacts.stageStartJacobians.push_back(std::move(jacobians[i]));
       }
     }
   }

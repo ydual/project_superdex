@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <vector>
 
 using namespace mochi;
@@ -79,6 +80,36 @@ class SoftGradient : public test::DeformableGradientTest {
     recentering.useRecentering = false;
     block->SetRecenteringParams(recentering, test::ExpectOK{});
     return block;
+  }
+
+  // A block with an IMLS collider thrown at another, without gravity, which it strikes with a
+  // glancing blow and sets spinning in 40 steps: the target, the thrown block, and the rollout of
+  // the thrown block's initial velocity.
+  std::tuple<Actor*, Actor*, Rollout> GlancingBlow() {
+    _scene->SetGravity(Real3{});
+    Actor* target = CreateBlock(
+        Int3{3, 3, 3},
+        Real3{0.09_r, 0.09_r, 0.09_r},
+        Real3{0.005_r, 0_r, 0_r},
+        true,
+        1e5_r,
+        Quaternion::FromRotationVector(Real3{0.1_r, 0.3_r, 0.05_r}));
+    Actor* block = CreateBlock(
+        Int3{3, 3, 3},
+        Real3{0.09_r, 0.09_r, 0.09_r},
+        Real3{-0.095_r, 0.02_r, 0.05_r},
+        true,
+        1e5_r,
+        Quaternion::FromRotationVector(Real3{-0.2_r, 0.1_r, 0.15_r}));
+    MakeDifferentiable();
+    std::vector<real> field(static_cast<size_t>(block->GetNumDofs()), 0_r);
+    for (size_t i = 0; i < field.size(); i += 3) {
+      field[i] = 0.7_r;
+      field[i + 2] = -0.5_r;
+    }
+    auto rollout = InitialVelocityRollout(block, field);
+    rollout.numSteps = 40;
+    return {target, block, rollout};
   }
 
   // Sets the velocities of a block at the first step to theta times a field, given per DoF.
@@ -417,32 +448,10 @@ TEST_F(SoftGradient, ElastoPlasticFrictionBetweenImlsSurfaces) {
 // propagation cross for contacts that nearly stick: with an epsilon of 1e-7 m, the gradient was off
 // by 7e-4 after 40 steps. Finite differences agree with it to 2e-4.
 TEST_F(SoftGradient, GlancingBlowBetweenImlsSurfaces) {
-  _scene->SetGravity(Real3{});
-  Actor* target = CreateBlock(
-      Int3{3, 3, 3},
-      Real3{0.09_r, 0.09_r, 0.09_r},
-      Real3{0.005_r, 0_r, 0_r},
-      true,
-      1e5_r,
-      Quaternion::FromRotationVector(Real3{0.1_r, 0.3_r, 0.05_r}));
-  Actor* block = CreateBlock(
-      Int3{3, 3, 3},
-      Real3{0.09_r, 0.09_r, 0.09_r},
-      Real3{-0.095_r, 0.02_r, 0.05_r},
-      true,
-      1e5_r,
-      Quaternion::FromRotationVector(Real3{-0.2_r, 0.1_r, 0.15_r}));
-  MakeDifferentiable();
+  auto const [target, block, rollout] = GlancingBlow();
   auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
   params.verbosity = VerbosityLevel::Silent;
   SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
-  std::vector<real> field(static_cast<size_t>(block->GetNumDofs()), 0_r);
-  for (size_t i = 0; i < field.size(); i += 3) {
-    field[i] = 0.7_r;
-    field[i + 2] = -0.5_r;
-  }
-  auto rollout = InitialVelocityRollout(block, field);
-  rollout.numSteps = 40;
   StateHandle const start = _scene->CaptureState(test::ExpectOK{});
   MOCHI_DEFER(_scene->ReleaseState(start));
   for (bool const elastoPlastic : {false, true}) {
@@ -455,6 +464,48 @@ TEST_F(SoftGradient, GlancingBlowBetweenImlsSurfaces) {
     _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
     ExpectMatch(Run(target, rollout, {1_r}, 1e-5_r), 2e-4_r);
   }
+}
+
+// The glancing blow of GlancingBlowBetweenImlsSurfaces, with velocity friction, back-propagated
+// with the direct inner solver: the outer solve is preconditioned with an LDLt factorization of the
+// approximate Hessian of each step, sparse for the 384 DoFs of the two blocks, instead of iterative
+// inner solves. Its gradient is that of the iterative inner solver to 1e-6 (they differ by 7e-8),
+// and finite differences with two steps agree with it to 2e-4 (they differ by 7e-5).
+TEST_F(SoftGradient, DirectInnerSolver) {
+  auto const [target, block, rollout] = GlancingBlow();
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  real gradients[2] = {};
+  for (bool const direct : {false, true}) {
+    auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+    params.verbosity = VerbosityLevel::Silent;
+    params.useDirectInnerSolver = direct;
+    SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+    for (real const fdStep : {1e-5_r, 2e-6_r}) {
+      _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+      auto const grads = Run(target, rollout, {1_r}, fdStep);
+      ExpectMatch(grads, 2e-4_r);
+      gradients[direct ? 1 : 0] = grads[0].second;
+    }
+  }
+  EXPECT_NEAR(gradients[1], gradients[0], 1e-6_r * std::abs(gradients[0]));
+}
+
+class SoftGradientWithWorkerThreads : public SoftGradient {
+ public:
+  SoftGradientWithWorkerThreads() {
+    _numWorkerThreads = 4;
+  }
+};
+
+// The glancing blow of GlancingBlowBetweenImlsSurfaces, with velocity friction, with worker threads,
+// which share the stage-start Jacobians of the contacts frozen for the back propagation.
+TEST_F(SoftGradientWithWorkerThreads, GlancingBlowBetweenImlsSurfaces) {
+  auto const [target, block, rollout] = GlancingBlow();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  ExpectMatch(Run(target, rollout, {1_r}, 1e-5_r), 2e-4_r);
 }
 
 // A block on a moving rigid plate with elasto-plastic friction: see CheckFrictionOnMovingRigidPlate.
