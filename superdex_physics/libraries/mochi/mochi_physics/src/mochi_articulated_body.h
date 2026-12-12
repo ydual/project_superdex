@@ -986,6 +986,7 @@ MOCHI_FORCE_INLINE void SetupCollidingJacobians(
       state.value,
       kTimeStep == TimeStep::Current ? transform.worldFromLocal
                                      : transform.worldFromLocalStageStart,
+      kTimeStep == TimeStep::StageStart,
       reg.get<CDofOffset const>(entArticulated.entity),
       samples,
       outJacobians,
@@ -1008,6 +1009,7 @@ MOCHI_FORCE_INLINE void SetupColliderJacobians(
                                 .value.Link(entArticulated.linkIndex);
   mochi::rigid::SetupColliderJacobiansImpl(
       state.value,
+      kTimeStep == TimeStep::StageStart,
       reg.get<CDofOffset const>(entArticulated.entity),
       rigidInertia,
       outJacobians,

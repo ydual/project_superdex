@@ -2010,14 +2010,14 @@ static void InitCollidingJacobians(
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization>",
-      &deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization>,
+      &deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.softActors);
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization>",
-      &deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization>,
+      &deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.shellActors);
@@ -2025,7 +2025,7 @@ static void InitCollidingJacobians(
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization>",
-      &deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization>,
+      &deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.rodActors);

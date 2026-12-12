@@ -410,6 +410,18 @@ struct ContactDetectionResult {
   DynamicArray<VMatrix3x3r> jacColliderFromWorldStageStart = {};
 
   /**
+   * @brief The Jacobians to collider space from world space of the contacts at the end of the step
+   * or, with stageStart, at its start: those that explicit normals evaluate, for the Jacobians of
+   * the stage-start contacts wrt the stage-start state (GradTarget::Previous). Without them, those
+   * at the end of the step.
+   */
+  [[nodiscard]] Span<VMatrix3x3r const> GetJacColliderFromWorld(bool stageStart) const {
+    return stageStart && jacColliderFromWorldStageStart.size() == jacColliderFromWorld.size()
+        ? MakeConstSpan(jacColliderFromWorldStageStart)
+        : MakeConstSpan(jacColliderFromWorld);
+  }
+
+  /**
    * @brief Jacobian wrt DoFs of the transformation to world space from collider space.
    * @note Empty for rigid colliders; 1-to-1 with sampleIndices for deformable colliders.
    */

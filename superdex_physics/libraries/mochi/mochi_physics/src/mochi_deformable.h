@@ -271,8 +271,9 @@ void AssembleAndProjectContactNonPotentialTerms(
       {.assemObj = true, .assemRes = true});
 }
 
-// Compute the contact Jacobians as colliding actor
-template <typename ActorTag, typename DiscretizationType>
+// Compute the contact Jacobians as colliding actor. At stage start, they map to the collider space
+// of the stage-start contacts.
+template <typename ActorTag, typename DiscretizationType, TimeStep kTimeStep>
 void SetupCollidingJacobians(
     ecs::Included<ActorTag>,
     ecs::Excluded<TagRomActor, TagNestedSoftActor, TagUseDeformableContactSkin>,

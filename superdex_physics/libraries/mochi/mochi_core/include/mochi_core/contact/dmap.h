@@ -223,8 +223,15 @@ class DMapRTOutput final : public DMapImpl {
   DMapRTOutput(int slice, TransformRT const& state, int offset, Vec4r com)
       : _slice(slice), _state(state), _offset(offset), _com(com) {}
 
-  void SetData(ContactDetectionResult const* query) {
+  // With stageStart, the output points are the stage-start contact positions, for the Jacobian of
+  // the stage-start contacts wrt the stage-start state (GradTarget::Previous).
+  void SetData(ContactDetectionResult const* query, bool stageStart = false) {
     _query = query;
+    _positions = stageStart ? MakeConstSpan(query->posCollidingStageStart)
+                            : MakeConstSpan(query->posColliding);
+    MOCHI_ASSERT_VERBOSE(
+        _positions.size() == query->posColliding.size(),
+        "Stage-start contact positions are missing.");
   }
 
   void WriteJacobianSlice(Span<int const> /* indsY */, Span<ContactJac> outJacsY) const override {
@@ -232,14 +239,14 @@ class DMapRTOutput final : public DMapImpl {
     MOCHI_ASSERT(outJacsY.size() > _slice, "Insufficient Jacobian slices");
     auto& outJacY = outJacsY[_slice];
 
-    outJacY.Resize(true, false, RigidSize::kDAll, isize(_query->posColliding));
+    outJacY.Resize(true, false, RigidSize::kDAll, isize(_positions));
 
     // Compute partial derivatives wrt state
     VMatrix3x3r rotT = ToVMatrix3x3Transpose(_state.GetRotation());
     Matrix<real, 3, 3> jacTrans = AsMatrixView(-rotT);
     for (int i = 0; i < outJacY.nContacts; i++) {
       outJacY.Jac(i).template LeftCols<3>(3) = jacTrans;
-      auto radiusVecLocal = ToSimd(_query->posColliding[i]) - _com;
+      auto radiusVecLocal = ToSimd(_positions[i]) - _com;
       outJacY.Jac(i).template MiddleCols<3>(3, 3) =
           AsMatrixView(lie::DMultRotTVecDRot(rotT, radiusVecLocal));
     }
@@ -255,6 +262,7 @@ class DMapRTOutput final : public DMapImpl {
   Vec4r const _com; // Local position of the center of mass
   ContactDetectionResult const* _query =
       nullptr; // Contact detection result including contact points
+  Span<Real3 const> _positions; // Output points: the contact points of _query at the target time
 };
 
 /**************************************************************************************************
