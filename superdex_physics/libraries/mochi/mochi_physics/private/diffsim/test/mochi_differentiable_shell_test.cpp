@@ -72,6 +72,9 @@ class ShellGradient : public test::DeformableGradientTest {
   // With elastoPlastic, the sheets use elasto-plastic friction, with each other and with the plane.
   std::pair<Actor*, Rollout> SetUpPushOnImlsSheet(bool elastoPlastic = false);
 
+  // Checks the gradients of a sheet on a moving rigid plate, see its definition.
+  void CheckFrictionOnMovingRigidPlate(bool elastoPlastic);
+
   static Rollout PushRollout(Actor* sheet, std::vector<int> dofs, std::vector<real> forces) {
     int constexpr kPushSteps = 10;
     Rollout rollout;
@@ -328,6 +331,98 @@ TEST_F(ShellGradient, ElastoPlasticPushOnImlsSheet) {
   ExpectMatch(Run(top, rollout, {0.3_r}, 1e-3_r), 2e-4_r);
   _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
   ExpectMatch(Run(top, rollout, {1.5_r}, 1e-4_r), 2e-4_r);
+}
+
+// A sheet on a rigid plate that slides on a frictionless plane, with friction between the sheet and
+// the plate, elasto-plastic or velocity-regularized. The sheet is pushed along x, or the plate
+// launched along x: slowly, the sheet sticks to the plate; the strongly pushed sheet slides on it,
+// and the sheet slides on the faster plate until it catches up with it. With elasto-plastic
+// friction, the anchors of the sheet are in the frame of the plate, whose pose moves them.
+void ShellGradient::CheckFrictionOnMovingRigidPlate(bool elastoPlastic) {
+  Actor* ground = test::CreateGroundPlane(_mochiContext, _scene);
+  ContactParams groundContact = ground->GetContactParams(test::ExpectOK{});
+  groundContact.coulombFrictionCoefficient = 0_r;
+  ground->SetContactParams(groundContact, test::ExpectOK{});
+
+  auto&& [plateCoordinates, plateConnectivity] =
+      UniformCubeTetMeshData(Int3{1, 1, 1}, Real3{0.4_r, 0.02_r, 0.4_r});
+  RigidActorParams plateParams;
+  plateParams.name = "Plate";
+  plateParams.shape = _mochiContext->CreateTetMeshShape(
+      Flatten(MakeSpan(plateCoordinates)),
+      Flatten(MakeSpan(plateConnectivity)),
+      test::ExpectOK{});
+  plateParams.colliderType = ColliderType::Box;
+  plateParams.density = 1000_r;
+  plateParams.worldFromLocal.SetTranslation(Real3{-0.2_r, 1e-3_r, -0.2_r});
+  plateParams.contact.coulombFrictionCoefficient = 0.5_r;
+  plateParams.contact.preferElastoPlasticFriction = elastoPlastic;
+  plateParams.contact.preslidingDisplacement = 2e-3_r;
+  Actor* plate = _scene->CreateRigidActor(plateParams, test::ExpectOK{});
+
+  // Off the center of the plate, so that the contacts are not symmetric.
+  Actor* sheet = CreateSheet(25e-3_r, kCells, kSize, Real2{-0.09_r, -0.11_r});
+  ContactParams contact = sheet->GetContactParams(test::ExpectOK{});
+  contact.preferElastoPlasticFriction = true;
+  contact.preslidingDisplacement = 2e-3_r;
+  sheet->SetContactParams(contact, test::ExpectOK{});
+  MakeDifferentiable();
+  for (int i = 0; i < 30; ++i) {
+    _scene->Step(kDt);
+  }
+
+  int const numNodes = sheet->GetNumDofs() / 3;
+  std::vector<int> dofs;
+  std::vector<real> forces;
+  real const weight = sheet->GetMass(test::ExpectOK{}) * 9.8_r;
+  for (int n = 0; n < numNodes; ++n) {
+    dofs.push_back(3 * n);
+    forces.push_back(0.5_r * weight / static_cast<real>(numNodes));
+  }
+  auto const pushRollout = PushRollout(sheet, dofs, forces);
+
+  // The plate launched along x at theta.
+  Rollout plateRollout;
+  plateRollout.apply = [=](real theta, int step) {
+    if (step == 0) {
+      plate->SetVelocity(Real3{theta, 0_r, 0_r}, Real3{}, test::ExpectOK{});
+    }
+  };
+  plateRollout.backward = [=](int step) {
+    if (step != 0) {
+      return 0_r;
+    }
+    std::vector<real> linear(3);
+    std::vector<real> angular(3);
+    SetVelocityBackward(plate, linear, angular, test::ExpectOK{});
+    return linear[0];
+  };
+
+  // See PushOnGround and SetUpPushOnImlsSheet.
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  params.epsFiniteDiff = 2.5e-8_r;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  using Case = std::pair<Rollout const*, real>;
+  for (auto const& [rollout, theta] :
+       {Case{&pushRollout, 0.3_r},
+        Case{&pushRollout, 3_r},
+        Case{&plateRollout, 0.02_r},
+        Case{&plateRollout, 0.1_r},
+        Case{&plateRollout, 0.5_r}}) {
+    _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+    ExpectMatch(Run(sheet, *rollout, {theta}), 1e-4_r);
+  }
+}
+
+TEST_F(ShellGradient, ElastoPlasticFrictionOnMovingRigidPlate) {
+  CheckFrictionOnMovingRigidPlate(/*elastoPlastic*/ true);
+}
+
+TEST_F(ShellGradient, VelocityFrictionOnMovingRigidPlate) {
+  CheckFrictionOnMovingRigidPlate(/*elastoPlastic*/ false);
 }
 
 // Back-propagation through IMLS self-contact is not supported.
