@@ -410,10 +410,30 @@ struct ContactDetectionResult {
   DynamicArray<VMatrix3x3r> jacColliderFromWorldStageStart = {};
 
   /**
+   * @brief The Jacobians to collider space from world space of the contacts at the end of the step
+   * or, with stageStart, at its start: those that explicit normals evaluate, for the Jacobians of
+   * the stage-start contacts wrt the stage-start state (GradTarget::Previous). Without them, those
+   * at the end of the step.
+   */
+  [[nodiscard]] Span<VMatrix3x3r const> GetJacColliderFromWorld(bool stageStart) const {
+    return stageStart && jacColliderFromWorldStageStart.size() == jacColliderFromWorld.size()
+        ? MakeConstSpan(jacColliderFromWorldStageStart)
+        : MakeConstSpan(jacColliderFromWorld);
+  }
+
+  /**
    * @brief Jacobian wrt DoFs of the transformation to world space from collider space.
    * @note Empty for rigid colliders; 1-to-1 with sampleIndices for deformable colliders.
    */
   DynamicArray<ColliderJacDofs> jacWorldFromDofs = {};
+
+  /**
+   * @brief Variable-width alternative to @ref jacWorldFromDofs, for deformable colliders whose
+   * contacts depend on more DoFs than ColliderJacDofs holds.
+   * @note Empty, or one row per entry of sampleIndices, in which case jacWorldFromDofs is empty and
+   * @ref ndofs is at least the widest row.
+   */
+  WideColliderJacDofs jacWorldFromDofsWide = {};
 
   /** @brief Number of DoFs in the mapping Jacobians. */
   int ndofs = 0;
@@ -498,6 +518,10 @@ struct ContactDetectionResult {
     MOCHI_ASSERT_EMPTY_ONE_OR_FULL(jacColliderFromWorld);
     MOCHI_ASSERT_EMPTY_ONE_OR_FULL(jacColliderFromWorldStageStart);
     MOCHI_ASSERT_EMPTY_OR_FULL(jacWorldFromDofs);
+    MOCHI_ASSERT_VERBOSE(
+        jacWorldFromDofsWide.empty() ||
+            (jacWorldFromDofs.empty() &&
+             jacWorldFromDofsWide.NumRows() == static_cast<int>(sampleIndices.size())));
     MOCHI_ASSERT_EMPTY_OR_FULL(forcePerUnitArea);
     MOCHI_ASSERT_EMPTY_OR_FULL(colliderIntegrationWeights);
     MOCHI_ASSERT_EMPTY_OR_FULL(colliderFeatureIndices);
@@ -519,6 +543,7 @@ struct ContactDetectionResult {
     jacColliderFromWorld.clear();
     jacColliderFromWorldStageStart.clear();
     jacWorldFromDofs.clear();
+    jacWorldFromDofsWide.clear();
     culledPositionsBuffer.clear();
     culledIndicesBuffer.clear();
     forcePerUnitArea.clear();
@@ -555,6 +580,14 @@ struct CollisionResponseResult : public NoCopy {
   // Derivative of the force with respect to the anchor offset (elasto-plastic friction only, see
   // ContactDetectionResult::anchorOffset), which is symmetric.
   DynamicArray<VSymMatrix3x3r> dforceAnchor = {};
+  // GradTarget::Previous only, computed if sized like the force: the gradient of the energy wrt the
+  // stage-start distance and SDF gradient (see BatchStageStartEnergyGrads). Not allocated from the
+  // allocator of the constructor.
+  DynamicArray<real> dEnergyDDistanceStageStart = {};
+  DynamicArray<Real3> dEnergyDGradStageStart = {};
+  // Likewise, computed with them if also sized like the force: the gradient of the energy wrt the
+  // stage-start colliding normal (see BatchStageStartEnergyGrads::dNormalColliding).
+  DynamicArray<Real3> dEnergyDNormalCollidingStageStart = {};
 
   CollisionResponseResult() = default;
 
@@ -700,6 +733,24 @@ struct BatchCollisionResponse {
   BatchDouble<kBatchSize> energy;
   BatchReal3<kBatchSize> force;
   BatchDForce<kBatchSize, kGradTarget> dForce;
+};
+
+// Gradient of the contact energy of a batch of contacts wrt the stage-start distance and SDF gradient
+// that friction and damping take with explicit normals (GradTarget::Previous only). The stage-start
+// force of the response includes the distance term only along the SDF gradient, as the gradient of
+// the distance wrt the contact point; colliders whose stage-start distance and normal also depend on
+// other DoFs (deforming surfaces) need these. With friction fading (see
+// ExperimentalEvalParams::fadeFriction), the energy also depends on the alignment of the stage-start
+// SDF gradient with the stage-start colliding normal: dGrad includes its term, and
+// dNormalColliding is the gradient wrt the colliding normal, which colliding actors whose normal
+// depends on their DoFs need.
+template <int kBatchSize>
+struct BatchStageStartEnergyGrads {
+  BatchReal<kBatchSize> dDistance;
+  BatchReal3<kBatchSize> dGrad;
+  BatchReal3<kBatchSize> dNormalColliding;
+  // Gradient of the dissipation energy wrt the norm of the normal force it takes (internal).
+  BatchReal<kBatchSize> dForceNorm;
 };
 
 // Penalty energy, force, force derivative and force norm of a batch of contacts, scaled by the
@@ -1023,11 +1074,18 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
     bool assemDForce,
     bool isSdfGradUnitary,
     bool isNormalCollidingUnitary,
-    BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential) {
+    BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential,
+    BatchStageStartEnergyGrads<kBatchSize>* outStageStart = nullptr) {
   static_assert(
       kCollResponseMaxBatchSize == 8,
       "Please update batched contact functions if the max batch size changes");
   static_assert(kBatchSize > 0 && kBatchSize <= kCollResponseMaxBatchSize, "Invalid batch size");
+  MOCHI_ASSERT_VERBOSE(
+      !outStageStart || (kGradTarget == GradTarget::Previous && assemForce),
+      "The stage-start energy gradients require GradTarget::Previous and the force.");
+  if constexpr (kGradTarget != GradTarget::Previous) {
+    outStageStart = nullptr;
+  }
   MOCHI_ASSERT_VERBOSE(
       !outDForceAnchor || (kGradTarget == GradTarget::Current && config.elastoPlasticFriction),
       "The anchor force derivative requires GradTarget::Current and elasto-plastic friction.");
@@ -1056,6 +1114,12 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
   V const pRelNScalar = Dot(pRel, normal);
   V3 const pRelN = pRelNScalar * normal;
   V3 const pRelT = pRel - pRelN;
+
+  // Gradient of the energy wrt the normal, with stage-start grads.
+  V3 dEnergyDNormal MOCHI_NO_INIT;
+  if (outStageStart) {
+    dEnergyDNormal = {};
+  }
 
   // Eigenvalues for dforce accumulation. The dforce matrix can be decomposed as:
   // dforce = eigP * P + eigN * n ⊗ n + eigDeltaT * t ⊗ t
@@ -1129,6 +1193,12 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       }
       if (outNonPotential) {
         outNonPotential->force -= tmp * slipT;
+      }
+      if (outStageStart) {
+        // slipT = P q with P = I - n n^T and q the slip before the projection: dslipT/dn δn =
+        // -(q·δn) n - (q·n) δn, and slipT ⊥ n.
+        V const slipN = config.elastoPlasticFriction ? Dot(pRel + anchorOffset, normal) : pRelNScalar;
+        dEnergyDNormal -= (tmp * slipN) * slipT;
       }
 
       // Output dforce
@@ -1222,6 +1292,9 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       if (outNonPotential) {
         outNonPotential->force -= tmp * pRelT;
       }
+      if (outStageStart) {
+        dEnergyDNormal -= (tmp * pRelNScalar) * pRelT;
+      }
 
       // Output dforce
       if (assemDForce) {
@@ -1264,6 +1337,9 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
       }
       if (outNonPotential) {
         outNonPotential->force -= tmp * pRelN;
+      }
+      if (outStageStart) {
+        dEnergyDNormal += (tmp * pRelNScalar) * pRel;
       }
 
       // Output dforce: The full derivative of the damping force includes both the derivative
@@ -1335,6 +1411,20 @@ MOCHI_FORCE_INLINE void ComputeBatchContactDissipationForceDForce(
     }
     if (assemDForce) {
       outDForce += Outer(dFPenalty * dEnergyFactor, sdfGrad);
+    }
+    if (outStageStart) {
+      // The energy is the force norm times the energy factor.
+      outStageStart->dForceNorm = StaticCast<V>(energyFactor);
+      // The force term above is -dE/dd0 times the gradient of the distance.
+      outStageStart->dDistance = -dFPenalty * StaticCast<V>(energyFactor);
+      // n = g / |g|: dE/dg = (I - n n^T) dE/dn / |g|.
+      if (isSdfGradUnitary) {
+        outStageStart->dGrad = dEnergyDNormal;
+      } else {
+        V const invNorm = 1_r / (Norm(sdfGrad) + std::numeric_limits<real>::min());
+        outStageStart->dGrad =
+            invNorm * (dEnergyDNormal - Dot(dEnergyDNormal, normal) * normal);
+      }
     }
   }
 }
@@ -1414,7 +1504,8 @@ MOCHI_FORCE_INLINE
         bool isNormalCollidingUnitary,
         BatchCollisionResponse<kBatchSize, kGradTarget>* outNonPotential,
         BatchSymMatrix3x3<kBatchSize>* outDForceAnchor = nullptr,
-        real* outTrustMargin = nullptr) {
+        real* outTrustMargin = nullptr,
+        BatchStageStartEnergyGrads<kBatchSize>* outStageStart = nullptr) {
   static_assert(
       kCollResponseMaxBatchSize == 8,
       "Please update batched contact functions if the max batch size changes");
@@ -1611,10 +1702,33 @@ MOCHI_FORCE_INLINE
         assemDForce,
         isSdfGradUnitary,
         isNormalCollidingUnitary,
-        outNonPotential);
+        outNonPotential,
+        outStageStart);
+    // With friction fading, the dissipation energy is the fade factor times that without it, with
+    // a factor (c - a) / (c + 1) of the alignment a = nCollider · nColliding of the stage-start
+    // normals where positive.
+    if (outStageStart) {
+      outStageStart->dNormalColliding = {};
+      if (useAlignmentFading && config.explicitNormals) {
+        V const fading = alignmentFactor > V{0_r};
+        V const unfadedForceNorm =
+            Select(fading, fPenalty / Select(fading, alignmentFactor, V{1_r}), V{0_r});
+        V const dEnergyDAlignment =
+            -unfadedForceNorm * outStageStart->dForceNorm * V{1_r / (cutoff + 1_r)};
+        outStageStart->dGrad += dEnergyDAlignment * nColliding;
+        outStageStart->dNormalColliding = dEnergyDAlignment * nCollider;
+      }
+    }
   } else if constexpr (kGradTarget == GradTarget::Current) {
     if (outDForceAnchor) {
       *outDForceAnchor = {};
+    }
+  } else {
+    // Without dissipation, the energy does not depend on the stage-start state.
+    if (outStageStart) {
+      outStageStart->dDistance = {};
+      outStageStart->dGrad = {};
+      outStageStart->dNormalColliding = {};
     }
   }
 
@@ -1662,8 +1776,16 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
     Span<double> outNonPotentialEnergy = {},
     Span<Real3> outNonPotentialForce = {},
     Span<VSymMatrix3x3r> outDForceAnchor = {},
-    real* outTrustMargin = nullptr) {
+    real* outTrustMargin = nullptr,
+    Span<real> outDEnergyDDistanceStageStart = {},
+    Span<Real3> outDEnergyDGradStageStart = {},
+    Span<Real3> outDEnergyDNormalCollidingStageStart = {}) {
   bool const assemNonPotential = !outNonPotentialEnergy.empty();
+  bool const assemStageStart =
+      kGradTarget == GradTarget::Previous && !outDEnergyDGradStageStart.empty();
+  MOCHI_ASSERT_VERBOSE(
+      outDEnergyDDistanceStageStart.size() == outDEnergyDGradStageStart.size() &&
+      (!assemStageStart || outDEnergyDGradStageStart.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemEnergy || (outEnergy.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemForce || (outForce.size() == kBatchSize));
   MOCHI_ASSERT_VERBOSE(!assemDForce || (outDForce.size() == kBatchSize));
@@ -1677,6 +1799,7 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
   BatchCollisionResponse<kBatchSize, kGradTarget> response MOCHI_NO_INIT;
   BatchCollisionResponse<kBatchSize, kGradTarget> nonPotential MOCHI_NO_INIT;
   BatchSymMatrix3x3<kBatchSize> dForceAnchor MOCHI_NO_INIT;
+  BatchStageStartEnergyGrads<kBatchSize> stageStart MOCHI_NO_INIT;
   ComputeBatchCollisionResponse<kBatchSize, kGradTarget>(
       response,
       distance,
@@ -1697,9 +1820,19 @@ MOCHI_FORCE_INLINE void ComputeBatchCollisionForceDForce(
       isNormalCollidingUnitary,
       assemNonPotential ? &nonPotential : nullptr,
       assemDForceAnchor ? &dForceAnchor : nullptr,
-      outTrustMargin);
+      outTrustMargin,
+      assemStageStart ? &stageStart : nullptr);
 
   // Store outputs to Spans
+  if (assemStageStart) {
+    Store<kBatchSize>(outDEnergyDDistanceStageStart.data(), stageStart.dDistance);
+    StoreTransposed<kBatchSize>(&outDEnergyDGradStageStart[0][0], stageStart.dGrad);
+    if (!outDEnergyDNormalCollidingStageStart.empty()) {
+      MOCHI_ASSERT_VERBOSE(outDEnergyDNormalCollidingStageStart.size() == kBatchSize);
+      StoreTransposed<kBatchSize>(
+          &outDEnergyDNormalCollidingStageStart[0][0], stageStart.dNormalColliding);
+    }
+  }
   if (assemNonPotential) {
     Store<kBatchSize>(outNonPotentialEnergy.data(), nonPotential.energy);
     StoreTransposed<kBatchSize>(&outNonPotentialForce[0][0], nonPotential.force);
@@ -1884,14 +2017,16 @@ MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturn(
   return scale * displacement;
 }
 
-// Vector-Jacobian product of ComputeBatchAnchorRadialReturn in the displacement, with the friction
-// normal held fixed: (dR/dw)^T adjoint (see ComputeBatchAnchorOffsetsVjp).
+// Vector-Jacobian product of ComputeBatchAnchorRadialReturn: (dR/dw)^T adjoint, and in
+// outNormalAdjoint (dR/dn)^T adjoint, that in the unit friction normal n (see
+// ComputeBatchAnchorOffsetsVjp).
 template <int kBatchSize>
 MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
     BatchReal3<kBatchSize> const& adjoint,
     BatchReal3<kBatchSize> const& displacement,
     BatchReal3<kBatchSize> const& normal,
-    BatchReal<kBatchSize> const& preslidingDisplacement) {
+    BatchReal<kBatchSize> const& preslidingDisplacement,
+    BatchReal3<kBatchSize>& outNormalAdjoint) {
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
   V3 const slipT = ProjectToTangentPlane<kBatchSize>(displacement, normal);
@@ -1901,6 +2036,9 @@ MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
   // Derivative of the scale on the slip branch, (w . adjoint) / |u|^2 u, zero while sticking.
   V radial = Dot(displacement, adjoint) * (invClampedSlipTNorm * invClampedSlipTNorm);
   radial &= slipTNorm > preslidingDisplacement;
+  // On the slip branch, |u|^2 = |w|^2 - (w . n)^2 for a unit n, so the scale delta / |u| changes
+  // with n by delta (w . n) / |u|^3 w, and R by that times w.
+  outNormalAdjoint = (scale * radial * Dot(displacement, normal)) * displacement;
   return scale * (adjoint - radial * slipT);
 }
 
@@ -2001,15 +2139,22 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsets(
  * - stick (|u| <= presliding displacement): zBar
  * - slip: (presliding displacement / |u|) (zBar - ((w . zBar) / |u|^2) u)
  * - lost anchor (see @ref AdvanceAnchorOffsets): zero
- * The friction normal is held fixed. R depends on p, p0 and z only through w, so wBar is the
- * adjoint of p and z, and -wBar that of p0. The inputs are those of @ref ComputeBatchAnchorOffsets.
+ * R depends on p, p0 and z only through w, so wBar is the adjoint of p and z, and -wBar that of p0.
+ * On the slip branch, R also depends on the friction normal n, through u. When the normal is that
+ * of the collider, n = g / |g| with g its SDF gradient (distanceGrad, or distanceGradStageStart
+ * with explicit normals), outSdfGradAdjoint receives the adjoint of g, (dR/dg)^T zBar, which the
+ * caller maps to the state that g depends on: zero on a plane, but not on a curved surface that
+ * moves, such as a RIMLS surface. It is zero for contacts that stick, lose their anchor, or use the
+ * normal of the colliding body. The inputs are those of @ref ComputeBatchAnchorOffsets.
  *
  * @param[in,out] inOutAdjoint zBar on input, wBar on output.
+ * @param[out] outSdfGradAdjoint Optional (empty to skip): adjoint of the SDF gradient g.
  * @param[in] anchorOffset Anchor offsets of the contact points at stage start.
  */
 template <int kBatchSize>
 MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
     Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint,
     Span<Real3 const> anchorOffset,
     Span<real const> distance,
     Span<Real3 const> distanceGrad,
@@ -2022,6 +2167,7 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
     bool isSdfGradUnitary,
     bool isNormalCollidingUnitary) {
   MOCHI_ASSERT_VERBOSE(inOutAdjoint.size() == kBatchSize);
+  MOCHI_ASSERT_VERBOSE(outSdfGradAdjoint.empty() || outSdfGradAdjoint.size() == kBatchSize);
 
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
@@ -2029,6 +2175,9 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
   // Without Coulomb friction, contacts lose their anchors.
   if (params.coulombFrictionCoefficient <= 0_r) {
     StoreTransposed<kBatchSize>(&inOutAdjoint[0][0], V3{});
+    if (!outSdfGradAdjoint.empty()) {
+      StoreTransposed<kBatchSize>(&outSdfGradAdjoint[0][0], V3{});
+    }
     return;
   }
 
@@ -2052,12 +2201,35 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
       isNormalCollidingUnitary);
   V3 zBar MOCHI_NO_INIT;
   LoadTransposed<kBatchSize>(&inOutAdjoint[0][0], zBar);
+  V3 nBar MOCHI_NO_INIT;
   V3 wBar = ComputeBatchAnchorRadialReturnVjp<kBatchSize>(
-      zBar, displacement, normal, V{params.preslidingDisplacement});
+      zBar, displacement, normal, V{params.preslidingDisplacement}, nBar);
   for (int k = 0; k < 3; ++k) {
     wBar[k] &= keep;
   }
   StoreTransposed<kBatchSize>(&inOutAdjoint[0][0], wBar);
+  if (outSdfGradAdjoint.empty()) {
+    return;
+  }
+  // n = g / |g| (see ComputeBatchDissipationNormal): gBar = (I - n n^T) nBar / |g|. A unit g is
+  // taken as is, and a near-zero one gives no normal.
+  V3 gBar{};
+  bool const useColliderNormal = params.frictionWithColliderNormal || !config.validCollidingNormals;
+  if (useColliderNormal) {
+    V3 sdfGrad MOCHI_NO_INIT;
+    LoadTransposed<kBatchSize>(
+        config.explicitNormals ? &distanceGradStageStart[0][0] : &distanceGrad[0][0], sdfGrad);
+    V const norm = Norm(sdfGrad);
+    gBar = isSdfGradUnitary
+        ? nBar
+        : (nBar - Dot(nBar, normal) * normal) *
+            (V{1_r} / Max(norm, V{std::numeric_limits<real>::min()}));
+    V const valid = keep & (norm >= V{100_r * kDefaultNearEqualEpsilon<real>});
+    for (int k = 0; k < 3; ++k) {
+      gBar[k] &= valid;
+    }
+  }
+  StoreTransposed<kBatchSize>(&outSdfGradAdjoint[0][0], gBar);
 }
 
 /**
@@ -2099,12 +2271,15 @@ void AdvanceAnchorOffsets(
  * @param[in] config Contact evaluation configuration of @ref AdvanceAnchorOffsets.
  * @param[in,out] inOutAdjoint Adjoint per contact: of the advanced offset on input, of the
  * displacement from the anchor on output.
+ * @param[out] outSdfGradAdjoint Optional (empty to skip), per contact: adjoint of the SDF gradient
+ * that gives the friction normal (see @ref ComputeBatchAnchorOffsetsVjp).
  */
 void AdvanceAnchorOffsetsVjp(
     ContactDetectionResult const& contactQuery,
     ContactParams const& params,
     ContactEvalConfig const& config,
-    Span<Real3> inOutAdjoint);
+    Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint = {});
 
 /**
  * @brief Sums of the collision response of contact points and of its moments about a reference

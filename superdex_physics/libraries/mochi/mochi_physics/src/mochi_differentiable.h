@@ -43,11 +43,18 @@ struct TagDifferentiableScene {};
 // Tag set by PrepareBackPropagate and cleared by BackPropagate.
 struct TagBackPropagationPrepared {};
 
-// Stores the state pair restored by PrepareBackPropagate.
+// Stores the state pair restored by PrepareBackPropagate, and the time step taken from the old state
+// to the new one. BackPropagate leaves the scene in the old state, whose CSceneTime holds the time
+// step before it instead, such as the default time step before the first step.
 struct CStatePair {
   StateHandle stateNew;
   StateHandle stateOld;
+  double timeStep = 0.0;
 };
+
+// The time step of the last step prepared for back-propagation, which maps the gradients wrt the
+// derived step of the old state, Δx = v dt, to gradients wrt its velocities v.
+[[nodiscard]] real BackPropagatedTimeStep(entt::registry const& reg);
 
 // Tag to denote a constraint with differentiable input (e.g. pose controller).
 struct TagConstraintWithDifferentiableInput {};
@@ -301,6 +308,69 @@ void AccumulateFrictionAnchorAdjoints(entt::registry& reg);
 // adjoint (-CDiffForceGrad), and stores their adjoint for the step before it. Call after
 // BackPropagationSolve, before restoring the old state.
 void PropagateFrictionAnchorAdjoints(entt::registry& reg);
+
+/**************************************************************************
+  Differentiable shell and soft actors
+*/
+
+// Back-propagates the friction anchor advance of the step of the shell and soft actors among actors
+// (see AccumulateFrictionAnchorAdjoints), whose contacts with elasto-plastic friction are on RIMLS
+// surfaces or on static colliders: adds the gradient wrt the current state to CDiffContainerState
+// and that wrt the stage-start state to CDiffContactGrad<GradTarget::Previous>, of the actor and of
+// its RIMLS colliders. The contacts with RIMLS surfaces must be frozen at the solution, with their
+// stage-start derivatives (see FreezeRimlsContacts): the slip of a contact is relative to its
+// material point, which moves with the stage-start state of the surface.
+void AccumulateDeformableAnchorAdvanceAdjoints(entt::registry& reg, Span<entt::entity const> actors);
+
+// Adds the dependence of the solve on the anchor offsets that the step of the shell and soft actors
+// among actors read (see PropagateFrictionAnchorAdjoints), with the actor data and the contacts at
+// the solution, and those with RIMLS surfaces frozen.
+void AccumulateDeformableSolveAnchorAdjoints(entt::registry& reg, Span<entt::entity const> actors);
+
+// Whether the elasto-plastic friction of a shell or soft actor is supported by back-propagation:
+// its anchors are on RIMLS surfaces, static colliders or rigid bodies, and it has no contact skin.
+bool SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::entity e);
+
+// Checks that a shell actor supports back-propagation.
+void ValidateShellDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
+
+// Checks that a soft actor supports back-propagation.
+void ValidateSoftDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
+
+// Emplaces the differentiability components of a shell or soft actor. Its derived state is the
+// previous step's delta of its displacement DoFs, Δx = dt·v.
+void InitDifferentiableDeformableActor(entt::registry& reg, entt::entity e);
+
+// Whether a shell or soft actor recenters its local frame after each step. Recentering moves the
+// local frame by the displacement of a pivot node, which back-propagation does not account for.
+bool UsesRecentering(entt::registry const& reg, entt::entity e);
+
+// Whether the step of a shell or soft actor read or produced elasto-plastic friction anchors (see
+// SupportsDeformableFrictionAnchors).
+bool DeformableUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
+
+// Whether an actor has elasto-plastic friction anchors on IMLS colliders, which back-propagation
+// supports for shell and soft actors only (see AccumulateDeformableAnchorAdvanceAdjoints).
+bool UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e);
+
+// [Differentiability] System to project the derived-state gradient of a shell or soft actor
+// (TagT) to its state gradient. The derived state Δx_k = q_k - q_{k-1} has ∂Δx_k/∂q_k = I.
+template <class TagT>
+MOCHI_FORCE_INLINE void ProjectDeformableDerivedStateGradient(
+    ecs::Included<TagT>,
+    CDiffContainerDerivedState const& derivedStateGrad,
+    CDiffContainerState& outStateGrad) {
+  AsView(outStateGrad) = derivedStateGrad;
+}
+
+// [Differentiability] System to shift the derived-state gradient of a shell or soft actor (TagT)
+// to the previous state: ∂Δx_k/∂q_{k-1} = -I.
+template <class TagT>
+MOCHI_FORCE_INLINE void ShiftDeformableDerivedStateGradient(
+    ecs::Included<TagT>,
+    CDiffContainerDerivedState& outDerivedStateGrad) {
+  outDerivedStateGrad *= -1_r;
+}
 
 namespace differentiable {
 void InitializeOnce(entt::registry& reg);

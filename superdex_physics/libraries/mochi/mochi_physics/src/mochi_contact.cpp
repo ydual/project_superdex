@@ -29,6 +29,7 @@
 #include "mochi_linear_contact_skin.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_scene_recorder.h"
 #include "mochi_shell.h"
@@ -61,6 +62,7 @@
 #include <optional>
 #include <ranges>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -501,7 +503,8 @@ static void QueryBasicShape(
     int* /* outNDofs */,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* /* outMapJac */,
-    DynamicArray<ColliderJacDofs>* /* outDofsJac */) {
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // Run the query.
   auto const colliderShape = reg.get<T const>(collider).shape;
   auto const collidingFromCollider = Invert(worldFromColliding) * worldFromCollider;
@@ -536,7 +539,8 @@ static void QueryMesh(
     int* /* outNDofs */,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* /* outMapJac */,
-    DynamicArray<ColliderJacDofs>* /* outDofsJac */) {
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // Run the query
   auto const& meshCollider = reg.get<CMeshCollider const>(collider);
   auto const collidingFromCollider = Invert(worldFromColliding) * worldFromCollider;
@@ -572,7 +576,8 @@ static void QuerySdf(
     int* outNDofs,
     DynamicArray<real>* /* outColliderIntegrationWeights */,
     DynamicArray<VMatrix3x3r>* outMapJac,
-    DynamicArray<ColliderJacDofs>* outDofsJac) {
+    DynamicArray<ColliderJacDofs>* outDofsJac,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   // The SDF frame may be different than the Collider frame, e.g. they may differ by the rigid
   // transform for ROM colliders.
   TransformRT worldFromSdf = worldFromCollider;
@@ -665,10 +670,12 @@ static void QueryPointCloud(
     int* outNDofs,
     DynamicArray<real>* outColliderIntegrationWeights,
     DynamicArray<VMatrix3x3r>* outMapJac,
-    DynamicArray<ColliderJacDofs>* outDofsJac) {
+    DynamicArray<ColliderJacDofs>* outDofsJac,
+    WideColliderJacDofs* /* outDofsJacWide */) {
   MOCHI_ASSERT(
       kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart,
       "QueryPointCloud assumes TimeStep::Current or TimeStep::StageStart");
+
   MOCHI_ASSERT_VERBOSE(
       colliderFeatureIndices.empty() == (outColliderFeatureIndices != nullptr),
       "Provide or request collider features, but not both or neither.");
@@ -750,6 +757,167 @@ static void QueryPointCloud(
       outDofsJac);
 }
 
+// Half thickness of a RIMLS surface: the point-cloud radius of a two-sided shell, zero for the
+// one-sided boundary of a soft actor.
+static real GetRimlsThickness(
+    entt::registry const& reg,
+    entt::entity collider,
+    CRimlsCollider const& rimlsCollider) {
+  return rimlsCollider.twoSided ? reg.get<CPointCloudColliderParams const>(collider).radius : 0_r;
+}
+
+// Narrow phase of colliders with a RIMLS surface (see CRimlsCollider), which replaces the query of
+// their collider type.
+template <TimeStep kTimeStep>
+static void QueryRimls(
+    entt::registry const& reg,
+    entt::entity collider,
+    entt::entity colliding,
+    AnyShape const& /* colliderBoundsInCollider */,
+    TransformRT const& worldFromColliding,
+    TransformRT const& worldFromCollider,
+    Span<Real3 const> positionsInColliding,
+    Span<int const> indicesToQuery,
+    ContactDetectionParams const& detectionParams,
+    Span<int const> colliderFeatureIndices,
+    DynamicArray<int>& outIndices,
+    DynamicArray<int>* outColliderFeatureIndices,
+    DynamicArray<Real3>& outContacts,
+    SdfInfo& outSdf,
+    bool& outIsSdfGradUnitary,
+    int* outNDofs,
+    DynamicArray<real>* outColliderIntegrationWeights,
+    DynamicArray<VMatrix3x3r>* outMapJac,
+    DynamicArray<ColliderJacDofs>* /* outDofsJac */,
+    WideColliderJacDofs* outDofsJacWide) {
+  static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  // indicesToQuery maps the points to the samples of the colliding actor, or is empty if they are
+  // the samples.
+  auto sampleOf = [&](int i) { return indicesToQuery.empty() ? i : indicesToQuery[i]; };
+  int const numPoints = isize(positionsInColliding);
+  // At the current time, the material points are those at the stage-start positions of the
+  // samples. Queries at the stage start, and second passes, which are at the stage start, use the
+  // points themselves.
+  DynamicArray<Real3> materialPositions;
+  DynamicArray<int> frozenContacts;
+  Span<int> captured;
+  if constexpr (kTimeStep == TimeStep::Current) {
+    if (colliderFeatureIndices.empty()) {
+      RimlsSampleFrame const frame =
+          GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider);
+      materialPositions.resize_noinit(numPoints);
+      for (int i = 0; i < numPoints; ++i) {
+        materialPositions[i] = frame(sampleOf(i));
+      }
+      // Frozen and captured contacts, per sample (see CRimlsCollider::frozen).
+      if (rimlsCollider.frozen || rimlsCollider.capturing) {
+        CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
+        MOCHI_ASSERT(contacts, "The colliding actor must be among the actors with frozen contacts.");
+        if (rimlsCollider.frozen) {
+          frozenContacts.resize_noinit(numPoints);
+          for (int i = 0; i < numPoints; ++i) {
+            frozenContacts[i] = contacts->inContact[sampleOf(i)];
+          }
+        } else if (indicesToQuery.empty()) {
+          captured = MakeSpan(contacts->inContact);
+        } else {
+          // Captured into a buffer of the points, then scattered to the samples.
+          frozenContacts.resize(numPoints, 0);
+          captured = MakeSpan(frozenContacts);
+        }
+      }
+    }
+  }
+  // With self-contact, the samples, which leave out their own neighborhood.
+  DynamicArray<RimlsSelfSample> selfSamples;
+  if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
+    selfSamples.resize(numPoints);
+    for (int i = 0; i < numPoints; ++i) {
+      std::ignore = GetRimlsSelfSample(reg, colliding, collider, sampleOf(i), selfSamples[i]);
+    }
+  }
+  // With explicit normals, friction acts in the plane of the stage-start normal of the collider,
+  // unless the pair takes the normal of the colliding actor (see ComputeBatchDissipationNormal).
+  bool slipOnStageStartNormal = false;
+  if constexpr (kTimeStep == TimeStep::Current) {
+    slipOnStageStartNormal = !materialPositions.empty() &&
+        reg.ctx<CSimulationParams const>().experimentalEval.explicitNormals &&
+        (GetContactPairParams(reg, colliding, collider).frictionWithColliderNormal ||
+         !ValidCollidingNormals(reg, colliding));
+  }
+  QueryRimlsCollider(
+      rimlsCollider,
+      reg.get<CFinalDisplacementRef<kTimeStep> const>(collider).value,
+      GetRimlsThickness(reg, collider, rimlsCollider),
+      /*selfContact=*/colliding == collider,
+      worldFromColliding,
+      worldFromCollider,
+      positionsInColliding,
+      detectionParams.tolerance,
+      colliderFeatureIndices,
+      outIndices,
+      outColliderFeatureIndices,
+      outContacts,
+      outSdf,
+      outIsSdfGradUnitary,
+      outNDofs,
+      outColliderIntegrationWeights,
+      outMapJac,
+      outDofsJacWide,
+      MakeConstSpan(materialPositions),
+      rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
+      captured,
+      slipOnStageStartNormal,
+      MakeConstSpan(selfSamples));
+  if constexpr (kTimeStep == TimeStep::Current) {
+    if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
+      CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
+      for (int i = 0; i < numPoints; ++i) {
+        if (captured[i] != 0) {
+          contacts->inContact[sampleOf(i)] = 1;
+        }
+      }
+    }
+  }
+}
+
+template <TimeStep kTimeStep>
+RimlsSampleFrame mochi::GetRimlsSampleFrame(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider) {
+  static_assert(kTimeStep == TimeStep::Current || kTimeStep == TimeStep::StageStart);
+  // Actors with a deforming surface store their stage-start samples apart; the samples of others
+  // are in their local frame at all times.
+  auto const* samplesStageStart = kTimeStep == TimeStep::StageStart
+      ? reg.try_get<CContactSamples<TimeStep::StageStart> const>(colliding)
+      : nullptr;
+  Span<Real3 const> const samples = samplesStageStart
+      ? MakeConstSpan(samplesStageStart->positions)
+      : MakeConstSpan(reg.get<CContactSamples<TimeStep::Current> const>(colliding).positions);
+  TransformRT const worldFromColliding = GetRootTransform<kTimeStep>(
+      reg.get<CTimeIntegratorState const>(colliding),
+      reg,
+      colliding,
+      reg.get<CRootTransform const>(colliding));
+  TransformRT const worldFromCollider = GetRootTransform<kTimeStep>(
+      reg.get<CTimeIntegratorState const>(collider),
+      reg,
+      collider,
+      reg.get<CRootTransform const>(collider));
+  return {.samples = samples, .colliderFromColliding = Invert(worldFromCollider) * worldFromColliding};
+}
+
+template RimlsSampleFrame mochi::GetRimlsSampleFrame<TimeStep::Current>(
+    entt::registry const&,
+    entt::entity,
+    entt::entity);
+template RimlsSampleFrame mochi::GetRimlsSampleFrame<TimeStep::StageStart>(
+    entt::registry const&,
+    entt::entity,
+    entt::entity);
+
 /*
   Get the query function pointer for full collision detection (points and distances)
 */
@@ -757,6 +925,10 @@ template <TimeStep kTimeStep>
 static auto GetQueryFuncForPointsAndSdf(entt::registry const& reg, entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
   auto queryFunc = &QueryBasicShape<CBoxCollider>;
+  // A RIMLS surface replaces the query of the collider type.
+  if (reg.all_of<CRimlsCollider>(collider)) {
+    return &QueryRimls<kTimeStep>;
+  }
   switch (colliderType) {
     case ColliderType::Sphere: {
       queryFunc = &QueryBasicShape<CSphereCollider>;
@@ -950,14 +1122,83 @@ static void QueryPointCloudPointsOnly(
       /*outJacWorldFromDofs=*/nullptr);
 }
 
+// Points-only query for colliders with a RIMLS surface: the stage-start positions of the contacts
+// relative to their material points.
+static void QueryRimlsPointsOnly(
+    entt::registry const& reg,
+    entt::entity collider,
+    entt::entity colliding,
+    TransformRT const& /* worldFromColliding */,
+    TransformRT const& worldFromCollidingStageStart,
+    TransformRT const& /* worldFromCollider */,
+    TransformRT const& worldFromColliderStageStart,
+    Span<Real3 const> /* samples */,
+    Span<Real3 const> samplesStageStart,
+    Span<int const> sampleIndices,
+    Span<int const> colliderFeatureIndices,
+    Span<Real3 const> /* posColliding */,
+    DynamicArray<Real3>& positionsBuffer,
+    DynamicArray<int>& outIndices,
+    DynamicArray<Real3>& outPosCollidingStageStart) {
+  MOCHI_ASSERT_VERBOSE(
+      isize(sampleIndices) == isize(colliderFeatureIndices),
+      "Size mismatch between colliding samples and collider features.");
+  if (sampleIndices.empty()) {
+    return;
+  }
+  // The query takes contiguous points.
+  positionsBuffer.clear();
+  positionsBuffer.reserve(sampleIndices.size());
+  for (int const i : sampleIndices) {
+    positionsBuffer.push_back(samplesStageStart[i]);
+  }
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  // With self-contact, the samples, which leave out their own neighborhood.
+  DynamicArray<RimlsSelfSample> selfSamples;
+  if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
+    selfSamples.resize(sampleIndices.size());
+    for (int i = 0; i < isize(sampleIndices); ++i) {
+      std::ignore = GetRimlsSelfSample(reg, colliding, collider, sampleIndices[i], selfSamples[i]);
+    }
+  }
+  SdfInfo sdfUnused;
+  bool isSdfGradUnitaryUnused{};
+  QueryRimlsCollider(
+      rimlsCollider,
+      reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(collider).value,
+      GetRimlsThickness(reg, collider, rimlsCollider),
+      /*selfContact=*/colliding == collider,
+      worldFromCollidingStageStart,
+      worldFromColliderStageStart,
+      MakeConstSpan(positionsBuffer),
+      /*tolerance=*/kInf,
+      colliderFeatureIndices,
+      outIndices,
+      /*outColliderFeatureIndices=*/nullptr,
+      outPosCollidingStageStart,
+      sdfUnused,
+      isSdfGradUnitaryUnused,
+      /*outNDofs=*/nullptr,
+      /*outColliderIntegrationWeights=*/nullptr,
+      /*outJacColliderFromWorld=*/nullptr,
+      /*outJacWorldFromDofsWide=*/nullptr,
+      /*materialPositions=*/{},
+      /*frozenContacts=*/{},
+      /*outCaptured=*/{},
+      /*slipOnStageStartNormal=*/false,
+      MakeConstSpan(selfSamples));
+  // Every contact has a position: the caller only reads outIndices for queries that miss some.
+  outIndices.clear();
+}
+
 /*
   Get the query function pointer for stage-start contact positions (points only). Unsuffixed
   arguments are current values.
 */
 static auto GetQueryFuncForPointsOnly(entt::registry const& reg, entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
-  // MappedSdfCollider requires a special function. Point-cloud colliders use their own query.
-  // Other colliders are rigid and just use a transform function.
+  // MappedSdfCollider and point-cloud colliders use their own queries (and RIMLS surfaces, see
+  // QueryRimlsPointsOnly). Other colliders are rigid and just use a transform function.
   if (colliderType == ColliderType::PointCloud) {
     return &QueryPointCloudPointsOnly;
   }
@@ -1289,8 +1530,10 @@ static void DetectCollisionsWithSingleCollider(
   outResult.jacColliderFromWorld.resize_noinit(1);
   outResult.jacColliderFromWorld[0] = ToVMatrix3x3Transpose(worldFromCollider.GetRotation());
 
-  // Only mapped colliders have Jacobians that aren't rotations.
-  outResult.isNormalCollidingUnitary = !reg.all_of<CSdfMapping<kTimeStep>>(collider);
+  // Only mapped colliders have Jacobians that aren't rotations. A RIMLS surface replaces the mapped
+  // SDF of a soft collider.
+  outResult.isNormalCollidingUnitary =
+      !reg.all_of<CSdfMapping<kTimeStep>>(collider) || reg.all_of<CRimlsCollider>(collider);
 
   // Run the collision query.
   auto queryFunc = GetQueryFuncForPointsAndSdf<kTimeStep>(reg, collider);
@@ -1313,7 +1556,8 @@ static void DetectCollisionsWithSingleCollider(
       &outResult.ndofs,
       &outResult.colliderIntegrationWeights,
       &outResult.jacColliderFromWorld,
-      &outResult.jacWorldFromDofs);
+      &outResult.jacWorldFromDofs,
+      &outResult.jacWorldFromDofsWide);
 
   // If the collider is a ROM with a rigid transform layer, add the rigid Jacobians.
   if (!outResult.sampleIndices.empty() && /*isContactMapped*/ (outResult.ndofs > 0) &&
@@ -1391,10 +1635,28 @@ static void EvalStageStartContactWithSingleCollider(
         nullptr, /* outNdofs: registered in the detection pass, no need to update */
         nullptr, /* outColliderIntegrationWeights: registered in the detection pass */
         &outResult.jacColliderFromWorldStageStart,
-        nullptr /* outDofsJac: registered in the detection pass, no need to update */);
+        nullptr, /* outDofsJac: registered in the detection pass, no need to update */
+        nullptr /* outDofsJacWide: likewise */);
 
     MOCHI_ASSERT_VERBOSE(
         isSdfGradUnitary == outResult.isSdfGradUnitary, "Inconsistent isSdfGradUnitary flags");
+  } else if (reg.all_of<CRimlsCollider>(collider)) {
+    QueryRimlsPointsOnly(
+        reg,
+        collider,
+        colliding,
+        worldFromColliding,
+        worldFromCollidingStageStart,
+        worldFromCollider,
+        worldFromColliderStageStart,
+        contactSamples.positions,
+        contactSamplesStageStart.positions,
+        outResult.sampleIndices,
+        outResult.colliderFeatureIndices,
+        outResult.posColliding,
+        outResult.culledPositionsBuffer,
+        outIndices,
+        outResult.posCollidingStageStart);
   } else {
     auto queryFunc = GetQueryFuncForPointsOnly(reg, collider);
     queryFunc(
@@ -1749,14 +2011,14 @@ static void InitCollidingJacobians(
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization>",
-      &deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization>,
+      &deformable::SetupCollidingJacobians<TagSoftActor, CFemBoundaryDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.softActors);
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization>",
-      &deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization>,
+      &deformable::SetupCollidingJacobians<TagShellActor, CFemSurfaceDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.shellActors);
@@ -1764,7 +2026,7 @@ static void InitCollidingJacobians(
   ScheduleForActorsWithCollJacs(
       sem,
       "deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization>",
-      &deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization>,
+      &deformable::SetupCollidingJacobians<TagRodActor, CFemSegmentDiscretization, kTimeStep>,
       reg,
       collidingJacsStorage,
       descendants.rodActors);
@@ -4601,6 +4863,30 @@ static void AssembleContactPairRanges(
         if (reportsNonPotential) {
           nonPotential.ResizeNoInit(numContacts, true, true, false);
         }
+        // The stage-start gradient of contacts with a deforming RIMLS surface has terms that the
+        // contact Jacobians miss (see AssembleRimlsStageStartGradient).
+        CRimlsCollider const* rimlsCollider = nullptr;
+        CRimlsCollider::FrozenContacts const* rimlsFrozen = nullptr;
+        if constexpr (kGradTarget == GradTarget::Previous) {
+          rimlsCollider = assemRes ? reg.try_get<CRimlsCollider const>(entity1) : nullptr;
+          rimlsFrozen = (rimlsCollider && rimlsCollider->frozen)
+              ? rimlsCollider->FindFrozenContacts(entity0)
+              : nullptr;
+          if (rimlsFrozen) {
+            response.dEnergyDDistanceStageStart.resize_noinit(numContacts);
+            response.dEnergyDGradStageStart.resize_noinit(numContacts);
+            // Colliding normals that depend on the stage-start state, through friction fading.
+            if (configPair.validCollidingNormals && configPair.fadeFriction) {
+              response.dEnergyDNormalCollidingStageStart.resize_noinit(numContacts);
+            } else {
+              response.dEnergyDNormalCollidingStageStart.clear();
+            }
+          } else {
+            response.dEnergyDDistanceStageStart.clear();
+            response.dEnergyDGradStageStart.clear();
+            response.dEnergyDNormalCollidingStageStart.clear();
+          }
+        }
         ComputeCollisionResponseRange<kGradTarget>(
             pairWork.pointRange,
             query,
@@ -4614,6 +4900,34 @@ static void AssembleContactPairRanges(
             response,
             reportsNonPotential ? &nonPotential : nullptr,
             taskTrustMargin);
+        // With the RIMLS stage-start gradient, the colliding Jacobians map the gradient wrt the
+        // sample, which replaces the force, and the gradient wrt the vertices is added here.
+        Span<ContactJac const*> responseJacs = jacs;
+        if (rimlsFrozen &&
+            AssembleRimlsStageStartGradient(
+                *rimlsCollider,
+                *rimlsFrozen,
+                query,
+                pairWork.pointRange,
+                samples.weights,
+                reg.get<CFinalDisplacementRef<TimeStep::Current> const>(entity1).value,
+                reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(entity1).value,
+                reg.get<CDofOffset const>(entity1).dofsOffset,
+                response,
+                taskRes)) {
+          responseJacs = pair.UsesLinearElementMap() ? Span<ContactJac const*>{}
+                                                     : jacs.subspan(0, pair.numCollidingJacs);
+          if (!response.dEnergyDNormalCollidingStageStart.empty()) {
+            deformable::AddCollidingNormalStageStartGradient(
+                reg,
+                entity0,
+                query,
+                pairWork.pointRange,
+                MakeConstSpan(response.dEnergyDNormalCollidingStageStart),
+                samples.weights,
+                taskRes);
+          }
+        }
         auto const assembleResponse = [&](CollisionResponseResult const& anyResponse,
                                           double* obj,
                                           ColumnVectorView<real> res,
@@ -4629,7 +4943,7 @@ static void AssembleContactPairRanges(
                 reg.get<CDofOffset const>(entity0).dofsOffset,
                 pairWork.pointRange,
                 anyResponse,
-                jacs,
+                responseJacs,
                 &taskLocalAlloc,
                 {.outObj = obj,
                  .outRes = res,
@@ -4642,14 +4956,14 @@ static void AssembleContactPairRanges(
           }
           // Mapped pairs hold only collider Jacobians here, none for async, and their energy is
           // assembled above.
-          if (!pair.UsesLinearElementMap() || !jacs.empty()) {
+          if (!pair.UsesLinearElementMap() || !responseJacs.empty()) {
             AssembleCollisionResponseRange(
                 pairWork.pointRange,
                 query,
                 anyResponse,
                 samples.weights,
-                jacs,
-                pair.numCollidingJacs,
+                responseJacs,
+                Min(pair.numCollidingJacs, isize(responseJacs)),
                 &taskLocalAlloc,
                 pair.UsesLinearElementMap() ? nullptr : obj,
                 res,
@@ -5597,6 +5911,20 @@ void mochi::contact::UpdateConservativePotentialColliders(entt::registry& reg) {
             });
       });
 
+  // Actors whose RIMLS surface has self-contact collide with themselves. Shells with point-cloud
+  // self-contact are already their own potential colliders.
+  reg.view<CRimlsCollider const, TagUseContact const, CContactLayer const>().each(
+      [&](entt::entity e, CRimlsCollider const& rimls, CContactLayer const& layer) {
+        if (rimls.selfExclusionRadius <= 0_r || reg.all_of<TagStaticActor>(e) ||
+            !contactTable.IsContactEnabled(e, e, layer.id, layer.id)) {
+          return;
+        }
+        auto& colliders = syncColliders.get(e);
+        if (std::ranges::find(colliders, e) == colliders.end()) {
+          colliders.emplace_back(e);
+        }
+      });
+
   FlagPotentialSyncColliders(reg);
 }
 
@@ -5825,8 +6153,27 @@ void mochi::CollisionDetectionPipeline(entt::registry& reg, CIslandDescendants c
         sem, "UpdateSpatialHashTable", &UpdateSpatialHashTable<kTimeStep>, reg, actors);
   }
 
+  // Likewise for the RIMLS surfaces of shell and soft colliders, and their stage-start surfaces,
+  // which define the material points of the contacts.
+  constexpr auto updateRimlsCollider = [] {
+    if constexpr (kTimeStep == TimeStep::Current) {
+      return &UpdateRimlsCollider;
+    } else {
+      return &UpdateRimlsColliderStageStart;
+    }
+  }();
+  ecs::ScheduleInvokeForEach(
+      sem, "UpdateRimlsCollider", updateRimlsCollider, reg, descendants.shellActors);
+  ecs::ScheduleInvokeForEach(
+      sem, "UpdateRimlsCollider", updateRimlsCollider, reg, descendants.softActors);
+
   // The above must complete before collision detection can start.
   sem.Wait();
+
+  // The bounds of the actors with a RIMLS surface, updated above, must contain it.
+  for (auto actors : {descendants.shellActors, descendants.softActors}) {
+    ecs::InvokeForEach(&ExpandBoundsToRimlsSurface, reg, actors);
+  }
 
   UpdateIslandColliderWorldBounds<kTimeStep>(reg, descendants.actors);
 

@@ -56,9 +56,12 @@ struct PrefabParams;
 
 /**
  * @brief Default finite-difference epsilon used by @ref BackPropagationSolverParams::epsFiniteDiff.
+ *
+ * @details In double precision, small enough to resolve friction that changes over slips of
+ * 1e-4 m, as velocity-regularized friction does at the default falloff velocity and 10 ms steps.
  */
 inline constexpr real kDefaultBackPropagationEpsFiniteDiff =
-    MOCHI_USE_DOUBLE_PRECISION ? 1e-7_r : 1e-4_r;
+    MOCHI_USE_DOUBLE_PRECISION ? 2.5e-8_r : 1e-4_r;
 } // namespace mochi
 
 namespace mochi::experimental {
@@ -614,6 +617,81 @@ struct McKibbenActuatorParams {
 /**************************************************************************************************
   Experimental API Methods:
 */
+
+/**
+ * @brief [Experimental] Parameters of the IMLS surface of a shell or soft collider.
+ *
+ * @see EnableImlsCollider
+ */
+struct ImlsColliderParams {
+  /**
+   * @brief Support radius of the surface: a contact depends on the surface vertices within this
+   * distance of the colliding point. 2 to 3 times the largest edge length of the surface mesh is a
+   * good start. Must exceed the contact range: the penalty threshold distance, plus the point-cloud
+   * radius for shells.
+   */
+  real radius = 0_r;
+
+  /// @brief Scale of the residual weight, relative to the radius. Smaller values are more robust
+  /// to points on other parts of the surface, at the cost of smoothness.
+  real sigmaR = 0.5_r;
+
+  /// @brief Scale of the normal weight. 0.5 keeps sharp features, 1.5 smooths them.
+  real sigmaN = 1_r;
+
+  /**
+   * @brief Whether the actor's own samples collide with the surface. A sample does not see the
+   * part of the surface around itself: the vertices within selfContactExclusionRadius of it at
+   * rest, measured along the surface on shells (geodesic distance) and in a straight line on soft
+   * actors. Parts of the surface that are apart along it collide: on shells, even those close in
+   * space at rest, such as the two sides of a sheet folded at rest. Shells need not enable
+   * PointCloudColliderParams::selfContact, which the IMLS surface replaces.
+   */
+  bool selfContact = false;
+
+  /**
+   * @brief Distance at rest within which a sample does not collide with its own surface (see
+   * selfContact); 0 for twice the support radius. Must exceed the support radius, so that the
+   * surface around a sample is entirely excluded: smaller distances make samples collide with their
+   * own neighborhood. On soft actors, features thinner than it at rest, such as the two faces of a
+   * thin plate, do not collide with each other. On shells, the distance is measured along the edges
+   * of the mesh from the vertices of the sample's triangle, which overestimates the geodesic
+   * distance by up to about 15% on regular triangulations: the default, twice the support radius,
+   * leaves the margin for it.
+   */
+  real selfContactExclusionRadius = 0_r;
+};
+
+/**
+ * @brief [Experimental] Makes other actors detect contact with a shell or soft actor against a
+ * smooth implicit surface through its surface vertices, instead of against its default collider
+ * (the spheres of a shell's point cloud, or the mapped SDF of a soft actor).
+ *
+ * The surface is the robust implicit moving least squares (RIMLS) surface of Du et al., "Robust and
+ * Artefact-Free Deformable Contact with Smooth Surface Representations" (2024).
+ * - Shell actors: the surface interpolates the shell's mesh and is two-sided, with the point-cloud
+ *   radius as its half thickness.
+ * - Soft actors: the surface interpolates the boundary of the tetrahedral mesh, and is one-sided:
+ *   its distance is negative inside the actor.
+ *
+ * The contact response (penalty, friction and damping) is the same as for other colliders. Unlike
+ * other deformable colliders, contacts with the surface can use elasto-plastic friction (see
+ * ContactParams::preferElastoPlasticFriction): each contact is attached to a material point of the
+ * surface, a smooth blend of the vertices near it, which keeps its friction preload across steps.
+ *
+ * @warning Experimental. Self-contact (see ImlsColliderParams::selfContact) is not supported in
+ * differentiable scenes. A colliding point that penetrates a soft actor deeper than the support radius finds no
+ * surface vertices, and so no contact. With ExperimentalEvalParams::explicitNormals, contacts with
+ * the surface have no friction or damping.
+ *
+ * @param[in] actor Shell actor with ColliderType::PointCloud, and with
+ * PointCloudColliderParams::colliderTriangleElementType unset; or soft actor with
+ * ColliderType::Sdf or ColliderType::Auto (see ExperimentalSoftActorParams::colliderType), that is
+ * not a ROM or nested actor and has neither a deep flow nor a contact skin.
+ * @param[in] params Parameters of the surface.
+ * @param[in,out] error Error status. Check @ref Error::IsOK for success.
+ */
+MOCHI_API void EnableImlsCollider(Actor* actor, ImlsColliderParams const& params, Error& error);
 
 /**
  * @brief Set force/torque and target pose on specific DoFs or links with various control modes.

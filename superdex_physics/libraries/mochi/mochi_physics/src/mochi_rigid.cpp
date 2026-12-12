@@ -478,6 +478,7 @@ void mochi::rigid::EntityPostLastStage(
 void rigid::SetupCollidingJacobiansImpl(
     TransformRT const& state,
     TransformRT const& transform,
+    bool stageStart,
     CDofOffset const& dofOffset,
     CContactSamples<TimeStep::Current> const& samples,
     CCollJacs<CollRole::Colliding>& outJacobians,
@@ -507,7 +508,7 @@ void rigid::SetupCollidingJacobiansImpl(
           transform,
           dofOffset.dofsOffset,
           samples.positions,
-          jac.query->jacColliderFromWorld);
+          jac.query->GetJacColliderFromWorld(stageStart));
       DMap<DMapRTInput> dmap(&dtransform);
       dmap.GetJac(jac.query->sampleIndices, jacs);
     }
@@ -520,6 +521,7 @@ void rigid::SetupCollidingJacobiansImpl(
 
 void rigid::SetupColliderJacobiansImpl(
     TransformRT const& state,
+    bool stageStart,
     CDofOffset const& dofOffset,
     CRigidBodyInertia const& rigidInertia,
     CCollJacs<CollRole::Collider>& outJacobians,
@@ -540,7 +542,7 @@ void rigid::SetupColliderJacobiansImpl(
     if (jac.useContactSums) {
       dmapRigidStructure.GetJac(jac.query->sampleIndices, jacs);
     } else {
-      dtransform.SetData(jac.query);
+      dtransform.SetData(jac.query, stageStart);
       dmap.GetJac({}, jacs);
     }
     if (jacAux) {

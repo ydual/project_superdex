@@ -223,8 +223,15 @@ class DMapRTOutput final : public DMapImpl {
   DMapRTOutput(int slice, TransformRT const& state, int offset, Vec4r com)
       : _slice(slice), _state(state), _offset(offset), _com(com) {}
 
-  void SetData(ContactDetectionResult const* query) {
+  // With stageStart, the output points are the stage-start contact positions, for the Jacobian of
+  // the stage-start contacts wrt the stage-start state (GradTarget::Previous).
+  void SetData(ContactDetectionResult const* query, bool stageStart = false) {
     _query = query;
+    _positions = stageStart ? MakeConstSpan(query->posCollidingStageStart)
+                            : MakeConstSpan(query->posColliding);
+    MOCHI_ASSERT_VERBOSE(
+        _positions.size() == query->posColliding.size(),
+        "Stage-start contact positions are missing.");
   }
 
   void WriteJacobianSlice(Span<int const> /* indsY */, Span<ContactJac> outJacsY) const override {
@@ -232,14 +239,14 @@ class DMapRTOutput final : public DMapImpl {
     MOCHI_ASSERT(outJacsY.size() > _slice, "Insufficient Jacobian slices");
     auto& outJacY = outJacsY[_slice];
 
-    outJacY.Resize(true, false, RigidSize::kDAll, isize(_query->posColliding));
+    outJacY.Resize(true, false, RigidSize::kDAll, isize(_positions));
 
     // Compute partial derivatives wrt state
     VMatrix3x3r rotT = ToVMatrix3x3Transpose(_state.GetRotation());
     Matrix<real, 3, 3> jacTrans = AsMatrixView(-rotT);
     for (int i = 0; i < outJacY.nContacts; i++) {
       outJacY.Jac(i).template LeftCols<3>(3) = jacTrans;
-      auto radiusVecLocal = ToSimd(_query->posColliding[i]) - _com;
+      auto radiusVecLocal = ToSimd(_positions[i]) - _com;
       outJacY.Jac(i).template MiddleCols<3>(3, 3) =
           AsMatrixView(lie::DMultRotTVecDRot(rotT, radiusVecLocal));
     }
@@ -255,6 +262,7 @@ class DMapRTOutput final : public DMapImpl {
   Vec4r const _com; // Local position of the center of mass
   ContactDetectionResult const* _query =
       nullptr; // Contact detection result including contact points
+  Span<Real3 const> _positions; // Output points: the contact points of _query at the target time
 };
 
 /**************************************************************************************************
@@ -832,6 +840,39 @@ class DMapInverse final : public DMapImpl {
 
     // Compute Jacobians dref_ddofs = - dref_ddef * ddef_ddofs, and copy per-contact DoF indices
     int const dl = (_query->jacColliderFromWorld.size() == 1 ? 0 : 1);
+
+    // Variable-width Jacobians: each contact fills the leading columns of its row. The remaining
+    // columns are zero and repeat the row's first DoF triplet, as padded contact-skin rows do.
+    if (!_query->jacWorldFromDofsWide.empty()) {
+      MOCHI_ASSERT(!_sharedDofs, "Variable-width collider Jacobians have per-contact DoFs.");
+      auto const& wide = _query->jacWorldFromDofsWide;
+      MOCHI_ASSERT_VERBOSE(wide.NumRows() == outJacY.nContacts);
+      int constexpr kMinWideContactsPerTask = 64;
+      ParallelForN(
+          "DMapInverse::WriteJacobianSliceWide",
+          outJacY.nContacts,
+          kMinWideContactsPerTask,
+          [&](int i) {
+            int const nDoFs = outJacY.nDoFsInternal;
+            Span<int const> const rowInds = wide.RowInds(i);
+            Span<Vec4r const> const rowJac = wide.RowJac(i);
+            int const rowSize = isize(rowInds);
+            MOCHI_ASSERT_VERBOSE(rowSize >= 3 && rowSize <= nDoFs);
+            MOCHI_ASSERT_VERBOSE(rowSize % 3 == 0 && nDoFs % 3 == 0, "Rows hold whole nodes.");
+            auto const jacColliderFromWorldT = Transpose3x3(_query->jacColliderFromWorld[i * dl]);
+            auto jacY = outJacY.Jac(i);
+            Span<int> const inds = outJacY.Inds(i);
+            for (int j = 0; j < rowSize; j++) {
+              jacY.Col(j) = AsColumnVectorView<3>(DotVecMat3x3(-rowJac[j], jacColliderFromWorldT));
+              inds[j] = _offset + rowInds[j];
+            }
+            for (int j = rowSize; j < nDoFs; j++) {
+              jacY.Col(j) = AsColumnVectorView<3>(Vec4r(0_r));
+              inds[j] = _offset + rowInds[(j - rowSize) % 3];
+            }
+          });
+      return;
+    }
     // About 20 μs per task at about 40 ns per contact with 9 DoFs (empirical).
     int constexpr kMinContactsPerTask = 512;
     ParallelForN(

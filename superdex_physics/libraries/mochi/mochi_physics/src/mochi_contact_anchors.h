@@ -32,18 +32,27 @@ namespace mochi {
 template <TimeStep kStep>
 struct CContactSamples;
 
-// Registry access of the friction anchor systems: whether a collider is rigid.
-using FrictionAnchorReg = ecs::PartialRegistry<TagRigidActor const, TagStaticActor const>;
+// Tags a deformable collider whose contacts keep friction anchors: each contact is attached to a
+// collider feature that follows the material (ContactDetectionResult::colliderFeatureIndices), and
+// its positions are relative to that feature. Set by the RIMLS collider (see CRimlsCollider).
+struct TagDeformableFrictionAnchors {};
+
+// Registry access of the friction anchor systems: whether a collider keeps friction anchors.
+using FrictionAnchorReg = ecs::PartialRegistry<
+    TagRigidActor const, TagStaticActor const, TagDeformableFrictionAnchors const>;
 
 // Whether contacts with the collider keep friction anchors, and so can use elasto-plastic friction:
-// only rigid colliders, static or dynamic, whose local frame follows the material. All async
-// colliders are static, so it only varies for sync contact.
+// rigid colliders, static or dynamic, whose local frame follows the material, and the deformable
+// colliders tagged with TagDeformableFrictionAnchors. All async colliders are static, so it only
+// varies for sync contact.
 [[nodiscard]] inline bool HasFrictionAnchors(FrictionAnchorReg reg, entt::entity collider) {
-  return reg.any_of<TagRigidActor, TagStaticActor>(collider);
+  return reg.any_of<TagRigidActor, TagStaticActor, TagDeformableFrictionAnchors>(collider);
 }
 
-// Friction anchor of a colliding contact sample on a rigid collider: a material point of the
-// collider.
+// Friction anchor of a colliding contact sample on a collider: a material point of the collider.
+// On a rigid collider, the point is in its local space. On a deformable collider (see
+// TagDeformableFrictionAnchors), it is relative to the collider feature of the contact, and the
+// anchor is released if the contact moves on to another feature.
 struct FrictionAnchor {
   static_assert(
       std::is_same_v<std::underlying_type_t<entt::entity>, uint32_t>,
@@ -52,16 +61,24 @@ struct FrictionAnchor {
   int sample = 0;
   uint32_t collider = 0; // entt::to_integral, which reflection can serialize
   Real3 point = {}; // In the collider's local space
+  int feature = kSentinelIndex; // Collider feature the point is relative to, if any
+#if MOCHI_USE_DOUBLE_PRECISION
+  // Fills the tail padding left by the 8-byte alignment of Real3, so that bulk copies and byte
+  // comparisons of anchors see no uninitialized bytes.
+  int unused = 0;
+#endif
 
   MOCHI_STRUCT_BEGIN(mochi::FrictionAnchor);
   MOCHI_FIELD(sample);
   MOCHI_FIELD(collider);
   MOCHI_FIELD(point);
+  MOCHI_FIELD(feature);
   MOCHI_STRUCT_END();
 };
 static_assert(
     std::is_trivially_copyable_v<FrictionAnchor> &&
-        sizeof(FrictionAnchor) == sizeof(int) + sizeof(uint32_t) + sizeof(Real3),
+        sizeof(FrictionAnchor) ==
+            (2 + MOCHI_USE_DOUBLE_PRECISION) * sizeof(int) + sizeof(uint32_t) + sizeof(Real3),
     "Anchors are copied in bulk, without padding.");
 
 enum class AnchorSet { Active, Pending };

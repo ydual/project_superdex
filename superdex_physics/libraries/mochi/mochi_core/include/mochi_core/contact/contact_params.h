@@ -264,7 +264,8 @@ struct ContactParams {
    * your own risk.
    *
    * @note Contacts that prefer elasto-plastic friction use it where it is supported: with rigid
-   * colliders, static or dynamic, including articulated links, and with an integration method whose
+   * colliders, static or dynamic, including articulated links, with shell colliders that have an
+   * IMLS surface (see experimental::EnableImlsCollider), and with an integration method whose
    * step ends at its last stage (@ref IntegrationMethod::BackwardEuler,
    * @ref IntegrationMethod::BDF2, @ref IntegrationMethod::BDF3, @ref IntegrationMethod::DIRK22 or
    * @ref IntegrationMethod::DIRK33). The other contacts use velocity-regularized friction.

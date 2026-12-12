@@ -40,11 +40,16 @@ void mochi::FillFrictionAnchorOffsets(
       isize(outResult.posCollidingStageStart) == numContacts,
       "Collision detection must evaluate the stage-start contact positions.");
   outResult.anchorOffset.resize_noinit(numContacts);
+  bool const hasFeatures = isize(outResult.colliderFeatureIndices) == numContacts;
   for (int c = 0; c < numContacts; ++c) {
     int const i =
         FindFrictionAnchorFromHint(index, anchors, outResult.sampleIndices[c], collider, inOutHint);
+    // The point of an anchor on a collider feature is relative to that feature: a contact that
+    // moved on to another feature releases it.
+    bool const hasAnchor = i != kSentinelIndex &&
+        (!hasFeatures || anchors[i].feature == outResult.colliderFeatureIndices[c]);
     outResult.anchorOffset[c] =
-        i == kSentinelIndex ? Real3{} : outResult.posCollidingStageStart[c] - anchors[i].point;
+        hasAnchor ? outResult.posCollidingStageStart[c] - anchors[i].point : Real3{};
   }
 }
 
@@ -98,6 +103,7 @@ void mochi::UpdateFrictionAnchors(
               isize(result.posColliding) == numContacts,
           "The anchor advance must fill the friction anchor offsets, which contacts keep them, and "
           "the contact positions.");
+      bool const hasFeatures = isize(result.colliderFeatureIndices) == numContacts;
       for (int i = 0; i < numContacts; ++i) {
         if (!result.keepsAnchor[i]) {
           continue;
@@ -114,7 +120,10 @@ void mochi::UpdateFrictionAnchors(
         }
         Real3 const& offset = result.anchorOffset[i];
         pending[numAnchors++] = FrictionAnchor{
-            .sample = sampleIdx, .collider = colliderId, .point = result.posColliding[i] - offset};
+            .sample = sampleIdx,
+            .collider = colliderId,
+            .point = result.posColliding[i] - offset,
+            .feature = hasFeatures ? result.colliderFeatureIndices[i] : kSentinelIndex};
       }
     }
   }

@@ -19,6 +19,7 @@
 #include "mochi_deformable.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_shell.h"
 
 #include <mochi_core/contact/contact_correspondence.h>
@@ -130,6 +131,40 @@ static void TransformToColliderSpacePointCloud(
   });
 }
 
+// Positions relative to the material points of the contacts, like QueryRimlsCollider.
+static void TransformToColliderSpaceRimls(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    CContactSamples<TimeStep::Current> const& samples,
+    VMatrix4x4r const& colliderFromCollidingT,
+    Span<ContactCorrespondence::Pair const> missingSamples,
+    Span<Real3> outPos) {
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  auto const& disp = reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider).value;
+  RimlsSampleFrame const frameStageStart =
+      GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider);
+  DynamicArray<int> pointVertices;
+  DynamicArray<real> pointWeights;
+  for (int i = 0; i < missingSamples.size(); ++i) {
+    int const sampleIdx = missingSamples[i].first;
+    Vec4r const collidingSamplePos = ToSimd(samples.positions[sampleIdx], 1_r);
+    Real3 const x = ToReal3(DotVecMat4x4(collidingSamplePos, colliderFromCollidingT));
+    // The stage-start contact had a material point, from the same stage-start data.
+    RimlsSelfSample selfSample;
+    bool const found = rimlsCollider.MaterialPoint(
+        frameStageStart(sampleIdx),
+        pointVertices,
+        pointWeights,
+        GetRimlsSelfSample(reg, colliding, collider, sampleIdx, selfSample));
+    MOCHI_ASSERT_VERBOSE(found, "A stage-start contact must have a material point.");
+    outPos[i] = found ? x -
+            rimlsCollider.MaterialPointPosition(
+                disp, MakeConstSpan(pointVertices), MakeConstSpan(pointWeights))
+                      : Real3{};
+  }
+}
+
 static void TransformToColliderSpaceRigid(
     CContactSamples<TimeStep::Current> const& samples,
     VMatrix4x4r const& colliderFromCollidingT,
@@ -163,10 +198,13 @@ static void AddPerCollisionMissingStageStartContacts(
     return;
   }
 
-  // Identify collider type.
-  bool const isMappedCollider =
+  // Identify collider type. A RIMLS surface replaces the mapped SDF of a soft collider, and its
+  // contacts have collider features and integration weights like those of point-cloud colliders.
+  bool const isRimlsCollider = reg.all_of<CRimlsCollider>(collider);
+  bool const isMappedCollider = !isRimlsCollider &&
       reg.try_get<CSdfMapping<TimeStep::Current> const>(collider) != nullptr;
-  bool const isPointCloudCollider = reg.all_of<TagUsePointCloudContact>(collider);
+  bool const isPointCloudCollider =
+      isRimlsCollider || reg.all_of<TagUsePointCloudContact>(collider);
 
   // Get the transform of the collider.
   auto const& root = reg.get<CRootTransform const>(collider);
@@ -181,7 +219,16 @@ static void AddPerCollisionMissingStageStartContacts(
   DynamicArray<Real3> posCollidingMissing(&allocator);
   int const numMissing = isize(missingSamples);
   posCollidingMissing.resize_noinit(numMissing);
-  if (isMappedCollider) {
+  if (isRimlsCollider) {
+    TransformToColliderSpaceRimls(
+        reg,
+        colliding,
+        collider,
+        samples,
+        colliderFromCollidingT,
+        missingSamples,
+        posCollidingMissing);
+  } else if (isMappedCollider) {
     TransformToColliderSpaceMapped(stageStart, missingSamples, posCollidingMissing);
   } else if (isPointCloudCollider) {
     TransformToColliderSpacePointCloud(
@@ -223,7 +270,9 @@ static void AddPerCollisionMissingStageStartContacts(
     current.colliderIntegrationWeights.reserve(newSize);
     current.colliderFeatureIndices.reserve(newSize);
   }
-  if (isMappedCollider || isPointCloudCollider) {
+  // Colliders with variable-width Jacobians (RIMLS surfaces) store them in jacWorldFromDofsWide.
+  bool const hasWideJacs = !stageStart.jacWorldFromDofsWide.empty();
+  if ((isMappedCollider || isPointCloudCollider) && !hasWideJacs) {
     current.jacWorldFromDofs.reserve(newSize);
   }
 
@@ -232,6 +281,10 @@ static void AddPerCollisionMissingStageStartContacts(
     current.isSdfGradUnitary = stageStart.isSdfGradUnitary;
     current.isNormalCollidingUnitary = stageStart.isNormalCollidingUnitary;
     current.ndofs = stageStart.ndofs;
+  }
+  if (hasWideJacs) {
+    // The appended rows may be wider than the current ones.
+    current.ndofs = Max(current.ndofs, stageStart.ndofs);
   }
 
   // Append missing stage-start contacts.
@@ -255,7 +308,11 @@ static void AddPerCollisionMissingStageStartContacts(
           stageStart.colliderIntegrationWeights[contactIdx]);
       current.colliderFeatureIndices.push_back(stageStart.colliderFeatureIndices[contactIdx]);
     }
-    if (isMappedCollider || isPointCloudCollider) {
+    if (hasWideJacs) {
+      current.jacWorldFromDofsWide.AppendRow(
+          stageStart.jacWorldFromDofsWide.RowInds(contactIdx),
+          stageStart.jacWorldFromDofsWide.RowJac(contactIdx));
+    } else if (isMappedCollider || isPointCloudCollider) {
       current.jacWorldFromDofs.push_back(stageStart.jacWorldFromDofs[contactIdx]);
     }
   }

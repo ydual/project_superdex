@@ -21,6 +21,8 @@
 #include "mochi_constraint.h"
 #include "mochi_contact_anchors.h"
 #include "mochi_joint_friction.h"
+#include "mochi_materials.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rigid.h"
 #include "mochi_simulation.h"
 #include "mochi_solve.h"
@@ -31,10 +33,12 @@
 #include <mochi_core/solvers/linear_solver.h>
 #include <mochi_core/solvers/newton_solver.h>
 #include <mochi_core/utils/assembly_params.h>
+#include <mochi_core/utils/defer.h>
 #include <mochi_core/utils/task_scheduler.h>
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <variant>
 
 using namespace mochi;
@@ -287,9 +291,38 @@ static void KrylovSolveZ(
   // matrix (e.g., by the forward solve), and later solves use the same approxHessian.
   bool hasOperatorChanged = true;
 
+  // The direct inner solver factors hat(dres) with LDLt, sparse for the condensed block-sparse
+  // matrix, at the first application. The factorization lasts while the operator is unchanged, so
+  // every outer iteration of this step reuses it. hat(dres) is positive semi-definite, so the
+  // factorization needs no pivoting; if it still meets a zero or non-finite pivot, the iterative
+  // inner solver takes over, from that first application.
+  std::optional<LinearSolver<real>> directLinearSolver;
+  if (backpropParams.useDirectInnerSolver) {
+    KrylovSolverParams directParams = innerLParams;
+    directParams.solverType = LinearSolverType::LDLT;
+    directParams.preconditionerType = PreconditionerType::None;
+    directLinearSolver.emplace(directParams);
+  }
+
   // Create callable preconditioner: solves hat(dres) * z = r using the inner linear solver
   auto precOp = [&](ColumnVectorView<real const> in, ColumnVectorView<real> out) {
     out.SetZero();
+    if (directLinearSolver) {
+      bool const factorize = hasOperatorChanged;
+      auto const status = directLinearSolver->Solve(
+          problemForward.GetDResidual(), in, out, factorize, InitialGuessHint::Zero);
+      if (IsConverged(status.convergence)) {
+        hasOperatorChanged = false;
+        return;
+      }
+      if (backpropParams.verbosity >= VerbosityLevel::Warning) {
+        MOCHI_LOG_WARNING(
+            "The LDLt factorization of the approximate Hessian failed. Using the iterative inner "
+            "solver.");
+      }
+      directLinearSolver.reset();
+      out.SetZero();
+    }
     precLinearSolver.Solve(approxHessian, in, out, hasOperatorChanged, InitialGuessHint::Zero);
     hasOperatorChanged = false;
   };
@@ -629,6 +662,31 @@ static void BackPropagationSolveIslandAsync(
   // the local solution vector from the prepared current actor states without rerunning preparation.
   GetSolutions(problemForward.solution, reg, descendants.actors, /*baseOffset*/ 0);
 
+  // Freeze the contacts with RIMLS surfaces to those at the solution: the finite differences of the
+  // residual below must not cross a change of the contacts (see CRimlsCollider::frozen).
+  bool const hasRimlsColliders = std::ranges::any_of(
+      descendants.actors, [&](entt::entity e) { return reg.all_of<CRimlsCollider>(e); });
+  if (hasRimlsColliders) {
+    // Detect the contacts at the solution, with an assembly of the residual: the assembly also
+    // updates the data that collision detection reads.
+    AssemblyParams const captureParams = {
+        .assemObj = false, .assemRes = true, .assemDRes = false, .gradTarget = GradTarget::Current};
+    problemForward.SetAssemblyFunction(
+        [&](SnleProblem<real>& problem, AssemblyParams const& /* params */) {
+          solver::AssembleIslandPipeline(reg, island, captureParams, problem);
+        });
+    solver::PostNewSolutionLocalPipeline(reg, island, problemForward.solution);
+    FreezeRimlsContacts(reg, descendants.actors, [&] {
+      problemForward.InvalidateCachedData();
+      problemForward.UpdateResidual();
+    });
+  }
+  MOCHI_DEFER({
+    if (hasRimlsColliders) {
+      UnfreezeRimlsContacts(reg, descendants.actors);
+    }
+  });
+
   // Stack memory for 3 vectors of max size. The filo stack allocator requires that vectors are
   // deallocated in reverse order, so we allocate all at max size upfront.
   int const maxVecSize = Max(dofsSize, derivedDofsSize);
@@ -636,6 +694,10 @@ static void BackPropagationSolveIslandAsync(
   ColumnVector<real> vec0(maxVecSize, &allocator);
   ColumnVector<real> vec1(maxVecSize, &allocator);
   ColumnVector<real> vec2(maxVecSize, &allocator);
+
+  // The anchor advance of shell and soft actors adds to the right-hand side. It reads the frozen
+  // contacts with RIMLS surfaces.
+  AccumulateDeformableAnchorAdvanceAdjoints(reg, descendants.actors);
 
   // 1. Collect rhs from CDiffContainerState
   auto rhs = vec0.TopRows(dofsSize); // use vec0 as rhs
@@ -714,6 +776,8 @@ static void BackPropagationSolveIslandAsync(
   if (readsContactAnchors) {
     ecs::InvokeForEach<ecs::policy::AllowReadWriteSameComponent>(
         &SetLinkForceContainer, reg, descendants.articulatedLinkActors);
+    // While the contacts with RIMLS surfaces are frozen.
+    AccumulateDeformableSolveAnchorAdjoints(reg, descendants.actors);
   }
 }
 
@@ -795,6 +859,14 @@ void mochi::EmplaceConstraintDifferentiabilityComponents(entt::registry& reg, en
   reg.emplace<CConstraintGlobalInputSparsityCache>(e);
 }
 
+real mochi::BackPropagatedTimeStep(entt::registry const& reg) {
+  auto const* statePair = reg.try_ctx<CStatePair const>();
+  double const timeStep = statePair && statePair->timeStep > 0.0
+      ? statePair->timeStep
+      : reg.ctx<CSceneTime const>().DeltaTime();
+  return static_cast<real>(timeStep);
+}
+
 void mochi::ResetBackPropagationContainers(
     CDiffStateGrad& outGradState,
     CDiffDerivedStepGrad& outGradDerivedStep,
@@ -843,6 +915,89 @@ void mochi::PrepareContactForceAdjoints(
       prepareAdjoints(*jac.query);
     }
   }
+}
+
+void mochi::ValidateShellDifferentiabilitySupport(
+    entt::registry const& reg,
+    entt::entity e,
+    Error& error) {
+  MOCHI_ERROR_IF_NOT(reg.all_of<TagShellActor>(e), error, "Not a shell actor.");
+  MOCHI_ERROR_RETURN(error);
+  MOCHI_ERROR_IF(
+      reg.get<CShellMaterialParams const>(e).stiffnessDampingCoefficient > 0_r,
+      error,
+      "Differentiable shells do not support stiffness damping.");
+  MOCHI_ERROR_IF(
+      reg.all_of<TagUseDeformableContactSkin>(e),
+      error,
+      "Differentiable shells do not support contact skins.");
+  MOCHI_ERROR_IF(
+      UsesRecentering(reg, e),
+      error,
+      "Differentiable shells do not support recentering. Set RecenteringParams::useRecentering = "
+      "false on the shell.");
+}
+
+void mochi::ValidateSoftDifferentiabilitySupport(
+    entt::registry const& reg,
+    entt::entity e,
+    Error& error) {
+  MOCHI_ERROR_IF_NOT(reg.all_of<TagSoftActor>(e), error, "Not a soft actor.");
+  MOCHI_ERROR_RETURN(error);
+  MOCHI_ERROR_IF(
+      reg.all_of<TagRomActor>(e), error, "Differentiable soft actors do not support ROMs.");
+  MOCHI_ERROR_IF(
+      reg.all_of<TagNestedSoftActor>(e),
+      error,
+      "Differentiable soft actors do not support nesting in articulated actors.");
+  MOCHI_ERROR_IF(
+      reg.get<CSoftMaterialParams const>(e).stiffnessDampingCoefficient > 0_r,
+      error,
+      "Differentiable soft actors do not support stiffness damping.");
+  MOCHI_ERROR_IF(
+      reg.all_of<TagUseDeformableContactSkin>(e),
+      error,
+      "Differentiable soft actors do not support contact skins.");
+  MOCHI_ERROR_IF(
+      UsesRecentering(reg, e),
+      error,
+      "Differentiable soft actors do not support recentering. Set "
+      "RecenteringParams::useRecentering = false on the actor.");
+}
+
+void mochi::InitDifferentiableDeformableActor(entt::registry& reg, entt::entity e) {
+  int const numDofs = reg.get<CActorDofInfo const>(e).dofsSize;
+  ecs::InvokeOnEntity<ecs::policy::AllowFullRegistryAccess>(
+      &EmplaceDifferentiabilityComponents, reg, e, numDofs);
+  // Contact-force adjoints, which the friction anchors add to (see
+  // AccumulateDeformableAnchorAdvanceAdjoints).
+  reg.emplace<CDiffContactGrad<GradTarget::Current>>(e, numDofs);
+  reg.emplace<CDiffContactGrad<GradTarget::Previous>>(e, numDofs);
+  if (reg.all_of<CFrictionAnchors<AnchorSet::Active>>(e)) {
+    EmplaceDifferentiableFrictionAnchorComponents(reg, e);
+  }
+}
+
+bool mochi::UsesRecentering(entt::registry const& reg, entt::entity e) {
+  auto const* params = reg.try_get<CRecenteringParams const>(e);
+  return params && params->useRecentering;
+}
+
+bool mochi::DeformableUsesFrictionAnchors(entt::registry const& reg, entt::entity e) {
+  auto const* active = reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e);
+  auto const* pending = reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e);
+  return (active && !active->anchors.empty()) || (pending && !pending->anchors.empty());
+}
+
+bool mochi::UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e) {
+  auto const onRimlsCollider = [&](auto const* anchors) {
+    return anchors && std::ranges::any_of(anchors->anchors, [&](FrictionAnchor const& anchor) {
+             entt::entity const collider{anchor.collider};
+             return reg.valid(collider) && reg.all_of<CRimlsCollider>(collider);
+           });
+  };
+  return onRimlsCollider(reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e)) ||
+      onRimlsCollider(reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e));
 }
 
 namespace mochi::differentiable {

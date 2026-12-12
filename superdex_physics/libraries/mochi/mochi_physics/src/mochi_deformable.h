@@ -81,6 +81,74 @@ void SetupActiveCollisionNormals(
     CContactSamples<TimeStep::Current> const& contactPositions,
     CActiveCollisions<kIsSync, TimeStep::Current>& activeCollisions);
 
+// The value at a contact sample of a soft actor or a shell without contact skin of a field given
+// per node, three values each, such as displacements: the samples interpolate their element nodes.
+[[nodiscard]] Real3 InterpolateAtContactSample(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    ColumnVectorView<real const> nodeValues);
+
+// Calls fn(dofIndex, weight) for each node of the element of a contact sample of a soft actor or a
+// shell without contact skin, with the DoF index of its first coordinate and its interpolation
+// weight at the sample (see InterpolateCollisionSamples).
+template <typename FnT>
+void ForEachContactSampleNode(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    FnT const& fn) {
+  MOCHI_ASSERT_VERBOSE(
+      !reg.any_of<TagUseDeformableContactSkin>(e),
+      "Contact skins do not interpolate the samples from the nodes.");
+  auto const visit = [&](auto const& femDisc) {
+    femDisc.Visit([&](auto const& discretizationImpl) {
+      using DiscretizationImplT = std::decay_t<decltype(discretizationImpl)>;
+      static int constexpr kNumQuads = DiscretizationImplT::kNumQuads;
+      auto const& element = discretizationImpl.femElements[sample / kNumQuads];
+      int const q = sample % kNumQuads;
+      auto const nodes = element.Nodes();
+      auto const localNodes = element.LocalNodes();
+      for (int i = 0; i < isize(nodes); ++i) {
+        fn(kSpaceDim3 * nodes[i], element.basisEvaluated[q][localNodes[i]]);
+      }
+    });
+  };
+  if (auto const* femDisc = reg.try_get<CFemBoundaryDiscretization const>(e)) {
+    visit(*femDisc);
+  } else {
+    visit(reg.get<CFemSurfaceDiscretization const>(e));
+  }
+}
+
+// The position at rest, at zero displacement, of a contact sample of a soft actor or a shell without
+// contact skin, in its local frame.
+[[nodiscard]] Real3 ContactSampleRestPosition(entt::registry const& reg, entt::entity e, int sample);
+
+// Adds to outNodeValues the transpose of InterpolateAtContactSample applied to value: the gradient
+// wrt the node values of the dot product of value with the interpolated field.
+void AddAtContactSample(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    Real3 const& value,
+    ColumnVectorView<real> outNodeValues);
+
+// Adds to outRes the gradient of the contact energy wrt the stage-start displacements of the
+// colliding actor e, a soft actor or a shell without contact skin, through the stage-start
+// normals of its contact samples (see SetupActiveCollisionNormals): for each contact s in
+// pointRange, weights[sample] (∂n_s/∂u)ᵀ dEnergyDNormal[s], with n_s the normal of the sample in
+// the collider frame of the query. The derivatives of the normals are central finite differences
+// of the element normals. Does nothing for other actors.
+void AddCollidingNormalStageStartGradient(
+    entt::registry const& reg,
+    entt::entity e,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<Real3 const> dEnergyDNormal,
+    Span<real const> weights,
+    ColumnVectorView<real> outRes);
+
 // With ReportsContactNonPotentialTerms, the response also holds the non-potential terms of its
 // samples (see CDeformablePointAsyncCollisionsResponse::GetNonPotentialEnergy). With
 // ReportsContactTrustMargin, outTrustMargin is lowered to the minimum trust margin of the contacts
@@ -235,8 +303,9 @@ void AssembleAndProjectContactNonPotentialTerms(
       {.assemObj = true, .assemRes = true});
 }
 
-// Compute the contact Jacobians as colliding actor
-template <typename ActorTag, typename DiscretizationType>
+// Compute the contact Jacobians as colliding actor. At stage start, they map to the collider space
+// of the stage-start contacts.
+template <typename ActorTag, typename DiscretizationType, TimeStep kTimeStep>
 void SetupCollidingJacobians(
     ecs::Included<ActorTag>,
     ecs::Excluded<TagRomActor, TagNestedSoftActor, TagUseDeformableContactSkin>,

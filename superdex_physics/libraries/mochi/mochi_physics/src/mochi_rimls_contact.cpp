@@ -1,0 +1,1173 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "mochi_rimls_contact.h"
+
+#include "mochi_active_collisions.h"
+#include "mochi_contact.h"
+#include "mochi_deformable.h"
+#include "mochi_discretization_components.h"
+#include "mochi_point_cloud_contact.h"
+#include "mochi_shell.h"
+
+#include <mochi_core/geometry/geometry_utils.h>
+#include <mochi_core/geometry/tetrahedral_mesh.h>
+#include <mochi_core/utils/constants.h>
+#include <mochi_core/utils/debug.h>
+#include <mochi_core/utils/math_utils.h>
+#include <mochi_core/utils/profile.h>
+#include <mochi_core/utils/simd.h>
+#include <mochi_core/utils/task_scheduler.h>
+
+#include <algorithm>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace mochi {
+
+static SpatialHashTable
+CreateRimlsHashTable(real radius, int numVertices, real spatialHashLoadFactor) {
+  MOCHI_ASSERT(radius > 0_r && numVertices > 0 && spatialHashLoadFactor > 0_r);
+  double const minNumBins =
+      std::ceil(static_cast<double>(numVertices) / static_cast<double>(spatialHashLoadFactor));
+  MOCHI_ASSERT(minNumBins >= 1.0 && minNumBins <= double(std::numeric_limits<int>::max()));
+  // The hash table returns at least the points within one cell size of a query position, in the
+  // infinity norm: cells of the support radius cover the support.
+  return {radius, numVertices, static_cast<int>(minNumBins)};
+}
+
+CRimlsCollider::CRimlsCollider(
+    rimls::RimlsParams const& paramsIn,
+    Span<Real3 const> referencePositionsIn,
+    Span<Int3 const> triangles,
+    Span<int const> vertexNodesIn,
+    bool twoSidedIn,
+    real spatialHashLoadFactor)
+    : params(paramsIn),
+      mesh(isize(referencePositionsIn), triangles),
+      hashTable(CreateRimlsHashTable(
+          paramsIn.radius,
+          isize(referencePositionsIn),
+          spatialHashLoadFactor)),
+      referencePositions(referencePositionsIn.begin(), referencePositionsIn.end()),
+      vertexNodes(vertexNodesIn.begin(), vertexNodesIn.end()),
+      twoSided(twoSidedIn),
+      positionsScratch(referencePositionsIn.begin(), referencePositionsIn.end()),
+      meshStageStart(isize(referencePositionsIn), triangles),
+      hashTableStageStart(CreateRimlsHashTable(
+          paramsIn.radius,
+          isize(referencePositionsIn),
+          spatialHashLoadFactor)),
+      positionsScratchStageStart(referencePositionsIn.begin(), referencePositionsIn.end()) {
+  MOCHI_ASSERT_VERBOSE(vertexNodes.empty() || isize(vertexNodes) == isize(referencePositions));
+  mesh.UpdatePositions(MakeConstSpan(positionsScratch));
+  meshStageStart.UpdatePositions(MakeConstSpan(positionsScratchStageStart));
+  for (int i = 0; i < isize(positionsScratch); ++i) {
+    hashTable.AddPoint(i, positionsScratch[i]);
+    hashTableStageStart.AddPoint(i, positionsScratchStageStart[i]);
+  }
+}
+
+void CRimlsCollider::ComputeGeodesicNeighborhoods(Span<Int3 const> triangles) {
+  MOCHI_PROFILE_SCOPE();
+  int const numVertices = isize(referencePositions);
+  // The edges of each vertex, in CSR format.
+  DynamicArray<int> edgeOffsets(static_cast<size_t>(numVertices + 1), 0);
+  for (Int3 const& triangle : triangles) {
+    for (int k = 0; k < 3; ++k) {
+      edgeOffsets[triangle[k] + 1] += 2;
+    }
+  }
+  std::partial_sum(edgeOffsets.begin(), edgeOffsets.end(), edgeOffsets.begin());
+  DynamicArray<int> edges(static_cast<size_t>(edgeOffsets.back()));
+  {
+    DynamicArray<int> fill(edgeOffsets.begin(), edgeOffsets.end() - 1);
+    for (Int3 const& triangle : triangles) {
+      for (int k = 0; k < 3; ++k) {
+        edges[fill[triangle[k]]++] = triangle[(k + 1) % 3];
+        edges[fill[triangle[k]]++] = triangle[(k + 2) % 3];
+      }
+    }
+  }
+
+  // Dijkstra from each vertex, up to the radius. Edges shared by two triangles appear twice, which
+  // only costs a relaxation.
+  geodesicOffsets.clear();
+  geodesicOffsets.resize(static_cast<size_t>(numVertices + 1), 0);
+  geodesicVertices.clear();
+  geodesicDistances.clear();
+  DynamicArray<real> distance(static_cast<size_t>(numVertices), kInf);
+  DynamicArray<int> reached;
+  using Entry = std::pair<real, int>;
+  std::priority_queue<Entry, std::vector<Entry>, std::greater<>> queue;
+  DynamicArray<std::pair<int, real>> row;
+  for (int source = 0; source < numVertices; ++source) {
+    distance[source] = 0_r;
+    reached.push_back(source);
+    queue.emplace(0_r, source);
+    while (!queue.empty()) {
+      auto const [d, v] = queue.top();
+      queue.pop();
+      if (d > distance[v]) {
+        continue;
+      }
+      for (int e = edgeOffsets[v]; e < edgeOffsets[v + 1]; ++e) {
+        int const u = edges[e];
+        real const du = d + Norm(referencePositions[u] - referencePositions[v]);
+        if (du < selfExclusionRadius && du < distance[u]) {
+          if (distance[u] == kInf) {
+            reached.push_back(u);
+          }
+          distance[u] = du;
+          queue.emplace(du, u);
+        }
+      }
+    }
+    row.clear();
+    for (int const v : reached) {
+      row.emplace_back(v, distance[v]);
+      distance[v] = kInf;
+    }
+    reached.clear();
+    std::ranges::sort(row);
+    for (auto const& [v, d] : row) {
+      geodesicVertices.push_back(v);
+      geodesicDistances.push_back(d);
+    }
+    geodesicOffsets[source + 1] = isize(geodesicVertices);
+  }
+}
+
+real CRimlsCollider::GeodesicDistance(int from, int to) const {
+  auto const first = geodesicVertices.begin() + geodesicOffsets[from];
+  auto const last = geodesicVertices.begin() + geodesicOffsets[from + 1];
+  auto const it = std::lower_bound(first, last, to);
+  return (it != last && *it == to) ? geodesicDistances[it - geodesicVertices.begin()] : kInf;
+}
+
+bool CRimlsCollider::IsInSelfNeighborhood(int vertex, RimlsSelfSample const& sample) const {
+  // The distance along the surface is at least the straight-line one.
+  bool const isNear = NormSqr(referencePositions[vertex] - sample.restPosition) <
+      selfExclusionRadius * selfExclusionRadius;
+  if (sample.numCorners == 0 || !isNear) {
+    return isNear;
+  }
+  for (int k = 0; k < sample.numCorners; ++k) {
+    int const corner = sample.corners[k];
+    real const toCorner = Norm(referencePositions[corner] - sample.restPosition);
+    if (toCorner + GeodesicDistance(corner, vertex) < selfExclusionRadius) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Weights of the vertices of a surface near a point (see rimls::RimlsMesh::MaterialPoint).
+static bool MaterialPointOn(
+    CRimlsCollider const& collider,
+    rimls::RimlsMesh const& mesh,
+    SpatialHashTable const& hashTable,
+    Real3 const& position,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights,
+    RimlsSelfSample const* selfSample) {
+  // Per thread, so that it doesn't allocate: the evaluation doesn't yield.
+  thread_local DynamicArray<int> candidates;
+  candidates.clear();
+  hashTable.IteratePointsNearPosition(
+      position, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  collider.ExcludeSelfNeighborhood(candidates, selfSample);
+  if (candidates.empty()) {
+    outVertices.clear();
+    outWeights.clear();
+    return false;
+  }
+  // The hash table visits bins in an order that depends on the query cell.
+  std::sort(candidates.begin(), candidates.end());
+  return mesh.MaterialPoint(
+      position, MakeConstSpan(candidates), collider.params, outVertices, outWeights);
+}
+
+bool CRimlsCollider::MaterialPoint(
+    Real3 const& positionStageStart,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights,
+    RimlsSelfSample const* selfSample) const {
+  return MaterialPointOn(
+      *this,
+      meshStageStart,
+      hashTableStageStart,
+      positionStageStart,
+      outVertices,
+      outWeights,
+      selfSample);
+}
+
+bool CRimlsCollider::MaterialPointOnScratch(
+    Real3 const& position,
+    DynamicArray<int>& outVertices,
+    DynamicArray<real>& outWeights,
+    RimlsSelfSample const* selfSample) const {
+  return MaterialPointOn(
+      *this, mesh, hashTable, position, outVertices, outWeights, selfSample);
+}
+
+// Sets a surface and its hash table to the vertices of the given displacements.
+static void UpdateSurface(
+    CRimlsCollider const& collider,
+    ColumnVectorView<real const> displacements,
+    rimls::RimlsMesh& outMesh,
+    SpatialHashTable& outHashTable,
+    DynamicArray<Real3>& outPositions) {
+  int const numVertices = isize(collider.referencePositions);
+  MOCHI_ASSERT_VERBOSE(
+      collider.vertexNodes.empty() ? displacements.size() == kSpaceDim3 * numVertices
+                                   : displacements.size() % kSpaceDim3 == 0);
+  outHashTable.Reset();
+  for (int i = 0; i < numVertices; ++i) {
+    Real3 const position = collider.VertexPosition(displacements, i);
+    outPositions[i] = position;
+    outHashTable.AddPoint(i, position);
+  }
+  outMesh.UpdatePositions(MakeConstSpan(outPositions));
+}
+
+void UpdateRimlsCollider(
+    CFinalDisplacementRef<TimeStep::Current> const& displacementsRef,
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsStageStartRef,
+    CRimlsCollider& outCollider) {
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.mesh,
+      outCollider.hashTable,
+      outCollider.positionsScratch);
+  UpdateSurface(
+      outCollider,
+      displacementsStageStartRef.value,
+      outCollider.meshStageStart,
+      outCollider.hashTableStageStart,
+      outCollider.positionsScratchStageStart);
+}
+
+void UpdateRimlsColliderStageStart(
+    CFinalDisplacementRef<TimeStep::StageStart> const& displacementsRef,
+    CRimlsCollider& outCollider) {
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.mesh,
+      outCollider.hashTable,
+      outCollider.positionsScratch);
+  UpdateSurface(
+      outCollider,
+      displacementsRef.value,
+      outCollider.meshStageStart,
+      outCollider.hashTableStageStart,
+      outCollider.positionsScratchStageStart);
+}
+
+void QueryRimlsCollider(
+    CRimlsCollider const& collider,
+    ColumnVectorView<real const> colliderDisplacements,
+    real thickness,
+    bool selfContact,
+    TransformRT const& worldFromColliding,
+    TransformRT const& worldFromCollider,
+    Span<Real3 const> positionsInColliding,
+    real tolerance,
+    Span<int const> colliderFeatureIndices,
+    DynamicArray<int>& outIndices,
+    DynamicArray<int>* outColliderFeatureIndices,
+    DynamicArray<Real3>& outPosColliding,
+    SdfInfo& outSdf,
+    bool& outIsSdfGradUnitary,
+    int* outNDofs,
+    DynamicArray<real>* outColliderIntegrationWeights,
+    DynamicArray<VMatrix3x3r>* outJacColliderFromWorld,
+    WideColliderJacDofs* outJacWorldFromDofsWide,
+    Span<Real3 const> materialPositions,
+    Span<int const> frozenContacts,
+    Span<int> outCaptured,
+    bool slipOnStageStartNormal,
+    Span<RimlsSelfSample const> selfSamples) {
+  MOCHI_PROFILE_SCOPE();
+  int const numPoints = isize(positionsInColliding);
+  MOCHI_ASSERT_VERBOSE(materialPositions.empty() || isize(materialPositions) == numPoints);
+  MOCHI_ASSERT_VERBOSE(frozenContacts.empty() || isize(frozenContacts) == numPoints);
+  MOCHI_ASSERT_VERBOSE(outCaptured.empty() || isize(outCaptured) == numPoints);
+
+  // The gradient of the RIMLS distance is close to unitary, but not exactly.
+  outIsSdfGradUnitary = false;
+
+  TransformRT const colliderFromColliding = Invert(worldFromCollider) * worldFromColliding;
+  VMatrix3x3r const colliderRotT = ToVMatrix3x3Transpose(worldFromCollider.GetRotation());
+  if (outJacColliderFromWorld != nullptr) {
+    outJacColliderFromWorld->resize_noinit(1);
+    (*outJacColliderFromWorld)[0] = colliderRotT;
+  }
+
+  // Self-contact leaves out the vertices near each point at rest; other actors see them all.
+  bool const detectsSelfContact =
+      selfContact && collider.selfExclusionRadius > 0_r && !selfSamples.empty();
+  MOCHI_ASSERT_VERBOSE(!detectsSelfContact || isize(selfSamples) == numPoints);
+  auto selfSample = [&](int i) -> RimlsSelfSample const* {
+    return detectsSelfContact ? &selfSamples[i] : nullptr;
+  };
+
+  auto materialPoint =
+      [&](int i, Real3 const& x, DynamicArray<int>& pointVertices, DynamicArray<real>& pointWeights) {
+        return collider.MaterialPoint(
+            materialPositions.empty() ? x : materialPositions[i],
+            pointVertices,
+            pointWeights,
+            selfSample(i));
+      };
+  // The points within the hash-table stencil of x on a surface, in order, without the neighborhood
+  // of the point for self-contact.
+  auto gatherCandidates =
+      [&](int i, Real3 const& x, SpatialHashTable const& hashTable, DynamicArray<int>& candidates) {
+        candidates.clear();
+        hashTable.IteratePointsNearPosition(
+            x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+        collider.ExcludeSelfNeighborhood(candidates, selfSample(i));
+        // The hash table visits bins in an order that depends on the query cell.
+        std::sort(candidates.begin(), candidates.end());
+      };
+  // The points are independent: the tasks take ranges of kPointsPerTask of them.
+  constexpr int kPointsPerTask = 32;
+
+  // Second pass over contacts detected earlier, at the stage start: positions relative to their
+  // material points in the given state, and the distance on the stage-start surface, which friction
+  // and damping use with ExperimentalEvalParams::explicitNormals.
+  if (!colliderFeatureIndices.empty()) {
+    MOCHI_ASSERT_VERBOSE(isize(colliderFeatureIndices) == numPoints);
+    outIndices.resize_noinit(numPoints);
+    std::iota(outIndices.begin(), outIndices.end(), 0);
+    outPosColliding.resize_noinit(numPoints);
+    outSdf.resize_noinit(numPoints);
+    ParallelForRange(
+        "QueryRimlsCollider second pass",
+        0,
+        numPoints,
+        kPointsPerTask,
+        kPointsPerTask,
+        [&](int begin, int end) {
+          DynamicArray<int> candidates;
+          DynamicArray<int> pointVertices;
+          DynamicArray<real> pointWeights;
+          for (int i = begin; i < end; ++i) {
+            Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
+            // The contacts had a material point when detected, from the same stage-start data.
+            bool const found = materialPoint(i, x, pointVertices, pointWeights);
+            MOCHI_ASSERT_VERBOSE(found, "A contact must have a material point.");
+            Real3 const relative = found ? x -
+                    collider.MaterialPointPosition(
+                        colliderDisplacements,
+                        MakeConstSpan(pointVertices),
+                        MakeConstSpan(pointWeights))
+                                         : Real3{};
+            outPosColliding[i] = relative;
+            gatherCandidates(i, x, collider.hashTableStageStart, candidates);
+            real distance = 0_r;
+            Real3 grad;
+            if (!candidates.empty() &&
+                collider.meshStageStart.Evaluate(
+                    x, MakeConstSpan(candidates), collider.params, distance, grad)) {
+              real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+              outSdf.val[i] = side * distance - thickness;
+              outSdf.grad[i] = side * grad;
+            } else {
+              // No surface: an infinite distance cancels friction and damping.
+              outSdf.val[i] = kInf;
+              real const norm = Norm(relative);
+              outSdf.grad[i] = norm > 0_r ? relative / norm : Real3{0_r, 0_r, 1_r};
+            }
+          }
+        });
+    return;
+  }
+
+  outIndices.clear();
+  outPosColliding.clear();
+  outSdf.clear();
+  MOCHI_ASSERT_VERBOSE(outColliderFeatureIndices && outJacWorldFromDofsWide);
+  outColliderFeatureIndices->clear();
+  outJacWorldFromDofsWide->clear();
+  if (outColliderIntegrationWeights != nullptr) {
+    outColliderIntegrationWeights->clear();
+  }
+  // Nonzero even without contacts: it marks the collider as deformable.
+  int maxRowSize = kSpaceDim3;
+
+  // A self pair without self-contact yields no contacts: every sample would be on the surface.
+  if (!selfContact || detectsSelfContact) {
+    Span<Real3 const> const vertexPositions = collider.mesh.Positions();
+    bool const frozen = !frozenContacts.empty();
+    // The contacts of each range of points, which are concatenated in order.
+    struct RangeContacts {
+      DynamicArray<int> indices;
+      DynamicArray<Real3> positions;
+      DynamicArray<real> distances;
+      DynamicArray<Real3> grads;
+      WideColliderJacDofs jacobians;
+    };
+    int const numRanges = (numPoints + kPointsPerTask - 1) / kPointsPerTask;
+    DynamicArray<RangeContacts> rangeContacts(numRanges);
+    ParallelForN("QueryRimlsCollider", numRanges, 1, [&](int range) {
+      RangeContacts& contacts = rangeContacts[range];
+      DynamicArray<int> candidates;
+      DynamicArray<int> stageStartCandidates;
+      DynamicArray<int> pointVertices;
+      DynamicArray<real> pointWeights;
+      DynamicArray<int> vertexIndices;
+      DynamicArray<NdArray<real, 3, 3>> vertexJacs;
+      DynamicArray<int> rowInds;
+      DynamicArray<Vec4r> rowJac;
+      int const end = Min(numPoints, (range + 1) * kPointsPerTask);
+      for (int i = range * kPointsPerTask; i < end; ++i) {
+        if (frozen && frozenContacts[i] == 0) {
+          continue;
+        }
+        Real3 const x = colliderFromColliding.TransformPoint(positionsInColliding[i]);
+        gatherCandidates(i, x, collider.hashTable, candidates);
+        if (candidates.empty()) {
+          continue;
+        }
+        // Most points with candidates are out of contact: the distance alone culls them, before
+        // the material point and the Jacobians, which give the same distance.
+        real distance = 0_r;
+        Real3 grad;
+        if (!frozen) {
+          if (!collider.mesh.Evaluate(
+                  x, MakeConstSpan(candidates), collider.params, distance, grad)) {
+            continue;
+          }
+          real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+          if (!(side * distance - thickness < tolerance)) {
+            continue;
+          }
+        }
+        if (!materialPoint(i, x, pointVertices, pointWeights)) {
+          continue;
+        }
+
+        // The normal of the slip: that of the stage-start surface at the stage-start position.
+        Real3 slipNormal;
+        bool hasSlipNormal = false;
+        if (slipOnStageStartNormal && !materialPositions.empty()) {
+          Real3 const& x0 = materialPositions[i];
+          gatherCandidates(i, x0, collider.hashTableStageStart, stageStartCandidates);
+          real distanceStageStart = 0_r;
+          hasSlipNormal = !stageStartCandidates.empty() &&
+              collider.meshStageStart.Evaluate(
+                  x0,
+                  MakeConstSpan(stageStartCandidates),
+                  collider.params,
+                  distanceStageStart,
+                  slipNormal);
+        }
+
+        if (!collider.mesh.EvaluateContact(
+                x,
+                MakeConstSpan(candidates),
+                collider.params,
+                MakeConstSpan(pointVertices),
+                MakeConstSpan(pointWeights),
+                distance,
+                grad,
+                vertexIndices,
+                vertexJacs,
+                hasSlipNormal ? &slipNormal : nullptr)) {
+          continue;
+        }
+
+        // Two-sided shell: the contact distance is |d| - thickness. One-sided boundary of a
+        // volume: the contact distance is d, negative inside.
+        real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+        real const contactDistance = side * distance - thickness;
+        if (!frozen && !(contactDistance < tolerance)) {
+          continue;
+        }
+        if (!outCaptured.empty()) {
+          outCaptured[i] = 1;
+        }
+
+        Real3 materialPosition = {};
+        for (int k = 0; k < isize(pointVertices); ++k) {
+          materialPosition += pointWeights[k] * vertexPositions[pointVertices[k]];
+        }
+        contacts.indices.push_back(i);
+        contacts.positions.push_back(x - materialPosition);
+        contacts.distances.push_back(contactDistance);
+        contacts.grads.push_back(side * grad);
+
+        // Jacobian of the world position of the material point wrt each DoF: the columns of the
+        // vertex Jacobians, rotated to the world frame.
+        rowInds.clear();
+        rowJac.clear();
+        for (int v = 0; v < isize(vertexIndices); ++v) {
+          auto const& jac = vertexJacs[v];
+          for (int d = 0; d < kSpaceDim3; ++d) {
+            Real3 const column =
+                worldFromCollider.GetRotation() * Real3{jac[0][d], jac[1][d], jac[2][d]};
+            rowInds.push_back(kSpaceDim3 * collider.VertexNode(vertexIndices[v]) + d);
+            rowJac.push_back(Load<kSpaceDim3, Vec4r>(&column[0]));
+          }
+        }
+        contacts.jacobians.AppendRow(MakeConstSpan(rowInds), MakeConstSpan(rowJac));
+      }
+    });
+
+    for (RangeContacts const& contacts : rangeContacts) {
+      outIndices.append(contacts.indices);
+      outPosColliding.append(contacts.positions);
+      outSdf.val.append(contacts.distances);
+      outSdf.grad.append(contacts.grads);
+      for (int row = 0; row < contacts.jacobians.NumRows(); ++row) {
+        outJacWorldFromDofsWide->AppendRow(
+            contacts.jacobians.RowInds(row), contacts.jacobians.RowJac(row));
+        maxRowSize = Max(maxRowSize, contacts.jacobians.RowSize(row));
+      }
+    }
+    outColliderFeatureIndices->resize(isize(outIndices), 0);
+    if (outColliderIntegrationWeights != nullptr) {
+      outColliderIntegrationWeights->resize(isize(outIndices), 1_r);
+    }
+  }
+
+  if (outNDofs != nullptr) {
+    *outNDofs = maxRowSize;
+  }
+}
+
+void ExpandBoundsToRimlsSurface(CRimlsCollider const& collider, CBoundingVolume& outBounds) {
+  outBounds.localShape = ExpandShape(outBounds.localShape, collider.params.radius);
+}
+
+// Stage-start derivatives of a contact at stage-start sample position x (see RimlsStageStartJacobian),
+// by central finite differences of the stage-start surface, which scratch holds and gets back.
+// False if the surface is not defined at x.
+static bool ComputeRimlsStageStartJacobian(
+    CRimlsCollider const& collider,
+    rimls::RimlsMesh& scratch,
+    Real3 const& x,
+    RimlsStageStartJacobian& out) {
+  rimls::RimlsParams const& params = collider.params;
+  DynamicArray<int> candidates;
+  collider.hashTableStageStart.IteratePointsNearPosition(
+      x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  std::sort(candidates.begin(), candidates.end());
+  real distance = 0_r;
+  Real3 grad;
+  DynamicArray<Real3> vertexGrads;
+  if (candidates.empty() ||
+      !scratch.Evaluate(
+          x, MakeConstSpan(candidates), params, distance, grad, &out.vertices, &vertexGrads)) {
+    return false;
+  }
+  // The weights are nonzero in the support only, where the distance depends on the vertices.
+  int const numVertices = isize(out.vertices);
+  DynamicArray<int> pointVertices;
+  DynamicArray<real> pointWeights;
+  auto weightsAt = [&](Real3 const& at, DynamicArray<real>& outWeights) {
+    outWeights.clear();
+    outWeights.resize(numVertices, 0_r);
+    if (!scratch.MaterialPoint(at, MakeConstSpan(candidates), params, pointVertices, pointWeights)) {
+      return;
+    }
+    for (int k = 0; k < isize(pointVertices); ++k) {
+      auto const it = std::lower_bound(out.vertices.begin(), out.vertices.end(), pointVertices[k]);
+      MOCHI_ASSERT_VERBOSE(it != out.vertices.end() && *it == pointVertices[k]);
+      if (it != out.vertices.end() && *it == pointVertices[k]) {
+        outWeights[static_cast<int>(it - out.vertices.begin())] = pointWeights[k];
+      }
+    }
+  };
+  weightsAt(x, out.weights);
+
+  // The distance is |d| - thickness on a two-sided surface: its derivatives take the side of d.
+  real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
+  int const numColumns = out.NumColumns();
+  out.dDistance.resize_noinit(numColumns);
+  out.dGrad.resize_noinit(numColumns);
+  out.dWeights.resize_noinit(numVertices * numColumns);
+  real const h = (MOCHI_USE_DOUBLE_PRECISION ? 1e-5_r : 1e-2_r) * params.radius;
+  DynamicArray<real> weightsPlus;
+  DynamicArray<real> weightsMinus;
+  // Evaluates the surface at x moved by dx, with the scratch surface as it is.
+  auto evaluate = [&](Real3 const& at, real& outDistance, Real3& outGrad, DynamicArray<real>& w) {
+    outDistance = 0_r;
+    outGrad = {};
+    scratch.Evaluate(at, MakeConstSpan(candidates), params, outDistance, outGrad);
+    weightsAt(at, w);
+  };
+  for (int variable = 0; variable <= numVertices; ++variable) {
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      real distancePlus = 0_r;
+      real distanceMinus = 0_r;
+      Real3 gradPlus;
+      Real3 gradMinus;
+      if (variable == 0) {
+        Real3 delta = {};
+        delta[c] = h;
+        evaluate(x + delta, distancePlus, gradPlus, weightsPlus);
+        evaluate(x - delta, distanceMinus, gradMinus, weightsMinus);
+      } else {
+        int const vertex = out.vertices[variable - 1];
+        Real3 const position = scratch.Positions()[vertex];
+        Real3 moved = position;
+        moved[c] = position[c] + h;
+        scratch.SetPosition(vertex, moved);
+        evaluate(x, distancePlus, gradPlus, weightsPlus);
+        moved[c] = position[c] - h;
+        scratch.SetPosition(vertex, moved);
+        evaluate(x, distanceMinus, gradMinus, weightsMinus);
+        scratch.SetPosition(vertex, position);
+      }
+      int const column = kSpaceDim3 * variable + c;
+      real const scale = 0.5_r / h;
+      out.dDistance[column] = side * scale * (distancePlus - distanceMinus);
+      out.dGrad[column] = side * scale * (gradPlus - gradMinus);
+      for (int k = 0; k < numVertices; ++k) {
+        out.dWeights[k * numColumns + column] = scale * (weightsPlus[k] - weightsMinus[k]);
+      }
+    }
+  }
+  return true;
+}
+
+// Sets the stage-start derivatives of the frozen contacts of a surface.
+static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e) {
+  auto& collider = reg.get<CRimlsCollider>(e);
+  for (auto& contacts : collider.frozenContacts) {
+    contacts.stageStartJacobians.clear();
+    contacts.stageStartJacobianIndices.clear();
+    contacts.stageStartJacobianIndices.resize(isize(contacts.inContact), -1);
+    // The contacts of the stage start that the current detection misses are added to the current
+    // ones (see AddMissingStageStartCollisions): they need the derivatives too.
+    DynamicArray<int> needed(contacts.inContact.begin(), contacts.inContact.end());
+    auto addStageStart = [&](auto const* collisions) {
+      if (!collisions) {
+        return;
+      }
+      for (ActiveCollision const& collision : *collisions) {
+        if (collision.colliderEntity == e) {
+          for (int const sample : collision.collisionResult.sampleIndices) {
+            needed[sample] = 1;
+          }
+        }
+      }
+    };
+    addStageStart(
+        reg.try_get<CActiveCollisions</*kIsSync*/ false, TimeStep::StageStart>>(contacts.colliding));
+    addStageStart(
+        reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::StageStart>>(contacts.colliding));
+    RimlsSampleFrame const frame =
+        GetRimlsSampleFrame<TimeStep::StageStart>(reg, contacts.colliding, e);
+    DynamicArray<int> samples;
+    for (int sample = 0; sample < isize(contacts.inContact); ++sample) {
+      if (needed[sample] != 0) {
+        samples.push_back(sample);
+      }
+    }
+    // The samples are independent: each task moves the vertices of its own copy of the surface.
+    int const numSamples = isize(samples);
+    DynamicArray<RimlsStageStartJacobian> jacobians;
+    jacobians.resize(numSamples);
+    DynamicArray<int> computed;
+    computed.resize(numSamples, 0);
+    constexpr int kSamplesPerTask = 16;
+    ParallelForRange(
+        "ComputeRimlsStageStartJacobians",
+        0,
+        numSamples,
+        kSamplesPerTask,
+        kSamplesPerTask,
+        [&](int begin, int end) {
+          rimls::RimlsMesh scratch = collider.meshStageStart;
+          for (int i = begin; i < end; ++i) {
+            computed[i] =
+                ComputeRimlsStageStartJacobian(collider, scratch, frame(samples[i]), jacobians[i])
+                ? 1
+                : 0;
+          }
+        });
+    for (int i = 0; i < numSamples; ++i) {
+      if (computed[i] != 0) {
+        contacts.stageStartJacobianIndices[samples[i]] = isize(contacts.stageStartJacobians);
+        contacts.stageStartJacobians.push_back(std::move(jacobians[i]));
+      }
+    }
+  }
+}
+
+bool AssembleRimlsStageStartGradient(
+    CRimlsCollider const& collider,
+    CRimlsCollider::FrozenContacts const& frozen,
+    ContactDetectionResult const& query,
+    Interval<int> pointRange,
+    Span<real const> intWeights,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    int colliderDofsOffset,
+    CollisionResponseResult& inOutResponse,
+    ColumnVectorView<real> outRes) {
+  int const numContacts = isize(query.sampleIndices);
+  if (isize(inOutResponse.dEnergyDGradStageStart) != numContacts ||
+      isize(query.sdfInfoStageStart.grad) != numContacts) {
+    return false;
+  }
+  for (int s : pointRange) {
+    if (!frozen.FindStageStartJacobian(query.sampleIndices[s])) {
+      return false;
+    }
+  }
+  DynamicArray<real> columnGrad;
+  DynamicArray<real> slipWeights;
+  for (int s : pointRange) {
+    int const sample = query.sampleIndices[s];
+    RimlsStageStartJacobian const& jacobian = *frozen.FindStageStartJacobian(sample);
+    int const numVertices = isize(jacobian.vertices);
+    int const numColumns = jacobian.NumColumns();
+    real const dDistance = inOutResponse.dEnergyDDistanceStageStart[s];
+    Real3 const dGrad = inOutResponse.dEnergyDGradStageStart[s];
+    // The force is minus the gradient wrt the stage-start position, with the distance term along
+    // the gradient of the distance: the gradient wrt the relative displacement p - p0 is the rest.
+    Real3 const dRel = inOutResponse.force[s] + dDistance * query.sdfInfoStageStart.grad[s];
+    // p - p0 = x - x0 - Σ_k w_k (v_k - v0_k): its derivative wrt w_k.
+    slipWeights.resize_noinit(numVertices);
+    for (int k = 0; k < numVertices; ++k) {
+      int const vertex = jacobian.vertices[k];
+      slipWeights[k] = -Dot(
+          dRel,
+          collider.VertexPosition(displacements, vertex) -
+              collider.VertexPosition(displacementsStageStart, vertex));
+    }
+    columnGrad.resize_noinit(numColumns);
+    for (int column = 0; column < numColumns; ++column) {
+      real value = dDistance * jacobian.dDistance[column] + Dot(dGrad, jacobian.dGrad[column]);
+      for (int k = 0; k < numVertices; ++k) {
+        value += slipWeights[k] * jacobian.dWeights[k * numColumns + column];
+      }
+      columnGrad[column] = value;
+    }
+    // The sample: p - p0 moves with -x0.
+    Real3 gradSample;
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      gradSample[c] = -dRel[c] + columnGrad[c];
+    }
+    inOutResponse.force[s] = -gradSample;
+    // The vertices: p - p0 moves with w_k v0_k.
+    if (!outRes.empty()) {
+      real const intWeight = intWeights[sample];
+      for (int k = 0; k < numVertices; ++k) {
+        int const offset = colliderDofsOffset + kSpaceDim3 * collider.VertexNode(jacobian.vertices[k]);
+        for (int c = 0; c < kSpaceDim3; ++c) {
+          outRes[offset + c] += intWeight *
+              (jacobian.weights[k] * dRel[c] + columnGrad[kSpaceDim3 * (1 + k) + c]);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+RimlsSelfSample const* GetRimlsSelfSample(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    RimlsSelfSample& outSample) {
+  auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
+  if (colliding != collider || rimlsCollider.selfExclusionRadius <= 0_r) {
+    return nullptr;
+  }
+  outSample.restPosition = deformable::ContactSampleRestPosition(reg, colliding, sample);
+  outSample.numCorners = 0;
+  if (!rimlsCollider.geodesicOffsets.empty()) {
+    // The vertices of a shell are its nodes.
+    deformable::ForEachContactSampleNode(reg, colliding, sample, [&](int dof, real /*weight*/) {
+      MOCHI_ASSERT_VERBOSE(
+          outSample.numCorners < RimlsSelfSample::kMaxCorners, "Too many sample nodes.");
+      outSample.corners[outSample.numCorners++] = dof / kSpaceDim3;
+    });
+  }
+  return &outSample;
+}
+
+Real3 AddRimlsSlipAdjoint(
+    CRimlsCollider const& collider,
+    RimlsStageStartJacobian const& jacobian,
+    Real3 const& slipBar,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    ColumnVectorView<real> outCurr,
+    ColumnVectorView<real> outPrev) {
+  int const numVertices = isize(jacobian.vertices);
+  int const numColumns = jacobian.NumColumns();
+  Real3 sampleGrad = {};
+  for (int k = 0; k < numVertices; ++k) {
+    int const vertex = jacobian.vertices[k];
+    int const offset = kSpaceDim3 * collider.VertexNode(vertex);
+    real const weight = jacobian.weights[k];
+    // The derivative of the slip wrt w_k, and the vertices at the end and the stage start.
+    real const slipWeight = -Dot(
+        slipBar,
+        collider.VertexPosition(displacements, vertex) -
+            collider.VertexPosition(displacementsStageStart, vertex));
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      outCurr[offset + c] -= weight * slipBar[c];
+      outPrev[offset + c] += weight * slipBar[c];
+    }
+    Span<real const> const dWeight =
+        MakeConstSpan(jacobian.dWeights).subspan(static_cast<size_t>(k * numColumns), numColumns);
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      sampleGrad[c] += slipWeight * dWeight[c];
+    }
+    for (int j = 0; j < numVertices; ++j) {
+      int const offsetJ = kSpaceDim3 * collider.VertexNode(jacobian.vertices[j]);
+      for (int c = 0; c < kSpaceDim3; ++c) {
+        outPrev[offsetJ + c] += slipWeight * dWeight[kSpaceDim3 * (1 + j) + c];
+      }
+    }
+  }
+  return sampleGrad;
+}
+
+void FreezeRimlsContacts(
+    entt::registry& reg,
+    Span<entt::entity const> actors,
+    std::function<void()> const& detect) {
+  // An entry for each actor that may collide with each surface, which its detection fills.
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->frozen = false;
+      collider->capturing = true;
+      collider->frozenContacts.clear();
+      for (entt::entity const colliding : actors) {
+        if (auto const* samples =
+                reg.try_get<CContactSamples<TimeStep::Current> const>(colliding)) {
+          DynamicArray<int> inContact;
+          inContact.resize(isize(samples->positions), 0);
+          collider->frozenContacts.push_back(
+              {.colliding = colliding, .inContact = std::move(inContact)});
+        }
+      }
+    }
+  }
+  detect();
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->capturing = false;
+      collider->frozen = true;
+      ComputeRimlsStageStartJacobians(reg, e);
+    }
+  }
+}
+
+Real3 AddRimlsGradientAdjoint(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    bool stageStart,
+    Real3 const& gBar,
+    ColumnVectorView<real> outGrad) {
+  real const gBarNorm = Norm(gBar);
+  if (gBarNorm == 0_r) {
+    return {};
+  }
+  auto const& rimls = reg.get<CRimlsCollider const>(collider);
+  rimls::RimlsMesh const& mesh = stageStart ? rimls.meshStageStart : rimls.mesh;
+  SpatialHashTable const& hashTable = stageStart ? rimls.hashTableStageStart : rimls.hashTable;
+  Real3 const x = stageStart
+      ? GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider)(sample)
+      : GetRimlsSampleFrame<TimeStep::Current>(reg, colliding, collider)(sample);
+  // The candidates of x serve both evaluations: Evaluate leaves out those beyond the radius.
+  DynamicArray<int> candidates;
+  hashTable.IteratePointsNearPosition(
+      x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  RimlsSelfSample selfSample;
+  rimls.ExcludeSelfNeighborhood(
+      candidates, GetRimlsSelfSample(reg, colliding, collider, sample, selfSample));
+  std::sort(candidates.begin(), candidates.end());
+  real distance = 0_r;
+  Real3 grad;
+  if (candidates.empty() ||
+      !mesh.Evaluate(x, MakeConstSpan(candidates), rimls.params, distance, grad)) {
+    return {};
+  }
+  real const side = (rimls.twoSided && distance < 0_r) ? -1_r : 1_r;
+  // Central differences along gBar, of a step small against the support radius, over which the
+  // surface varies.
+  real const h = (sizeof(real) == sizeof(float) ? 1e-3_r : 1e-6_r) * rimls.params.radius;
+  Real3 const direction = gBar / gBarNorm;
+  real const scale = side * gBarNorm / (2_r * h);
+  DynamicArray<int> vertices[2];
+  DynamicArray<Real3> vertexGrads[2];
+  Real3 grads[2];
+  for (int k = 0; k < 2; ++k) {
+    Real3 const xk = x + (k == 0 ? h : -h) * direction;
+    if (!mesh.Evaluate(
+            xk,
+            MakeConstSpan(candidates),
+            rimls.params,
+            distance,
+            grads[k],
+            &vertices[k],
+            &vertexGrads[k])) {
+      return {};
+    }
+  }
+  for (int k = 0; k < 2; ++k) {
+    real const sign = k == 0 ? scale : -scale;
+    for (int j = 0; j < isize(vertices[k]); ++j) {
+      int const offset = kSpaceDim3 * rimls.VertexNode(vertices[k][j]);
+      for (int c = 0; c < kSpaceDim3; ++c) {
+        outGrad[offset + c] += sign * vertexGrads[k][j][c];
+      }
+    }
+  }
+  return scale * (grads[0] - grads[1]);
+}
+
+void RebaseRimlsFrictionAnchors(entt::registry& reg, entt::entity colliding) {
+  auto rebase = [&](auto* collisions) {
+    if (!collisions) {
+      return;
+    }
+    DynamicArray<int> pointVertices;
+    DynamicArray<real> pointWeights;
+    for (ActiveCollision& collision : *collisions) {
+      auto const* collider = std::as_const(reg).try_get<CRimlsCollider const>(collision.colliderEntity);
+      ContactDetectionResult& result = collision.collisionResult;
+      if (!collider || result.keepsAnchor.empty()) {
+        continue;
+      }
+      // The material point of the next step is that of the stage-start surface at the stage-start
+      // position of the sample: the surface and the positions of this step's end, which the last
+      // collision detection evaluated.
+      RimlsSampleFrame const frame =
+          GetRimlsSampleFrame<TimeStep::Current>(reg, colliding, collision.colliderEntity);
+      Span<Real3 const> const vertexPositions = collider->mesh.Positions();
+      for (int k = 0; k < isize(result.sampleIndices); ++k) {
+        Real3 const x = frame(result.sampleIndices[k]);
+        RimlsSelfSample selfSample;
+        if (!collider->MaterialPointOnScratch(
+                x,
+                pointVertices,
+                pointWeights,
+                GetRimlsSelfSample(
+                    reg, colliding, collision.colliderEntity, result.sampleIndices[k], selfSample))) {
+          continue;
+        }
+        Real3 materialPosition = {};
+        for (int v = 0; v < isize(pointVertices); ++v) {
+          materialPosition += pointWeights[v] * vertexPositions[pointVertices[v]];
+        }
+        result.posColliding[k] = x - materialPosition;
+      }
+    }
+  };
+  rebase(reg.try_get<CActiveCollisions</*kIsSync*/ false, TimeStep::Current>>(colliding));
+  rebase(reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::Current>>(colliding));
+}
+
+void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors) {
+  for (entt::entity const e : actors) {
+    if (auto* collider = reg.try_get<CRimlsCollider>(e)) {
+      collider->frozen = false;
+      collider->frozenContacts.clear();
+    }
+  }
+}
+
+namespace rimls_contact {
+void InitializeOnce(entt::registry& reg) {
+  ecs::RegisterComponent<CRimlsCollider>(reg);
+  ecs::RegisterComponent<TagDeformableFrictionAnchors>(reg);
+}
+
+static void EnableForShell(
+    entt::registry& reg,
+    entt::entity e,
+    rimls::RimlsParams const& rimlsParams,
+    Error& error) {
+  MOCHI_ERROR_IF_NOT(
+      reg.all_of<TagUsePointCloudContact>(e),
+      error,
+      "IMLS colliders require a shell with ColliderType::PointCloud.");
+  MOCHI_ERROR_RETURN(error);
+  // The vertices of the surface are the shell's nodes, whose DoFs move them: the point cloud must
+  // be nodal.
+  MOCHI_ERROR_IF_NOT(
+      std::holds_alternative<NodalColliderDiscretization>(
+          reg.get<CColliderPointCloudDiscretization const>(e).value),
+      error,
+      "IMLS colliders require a nodal point cloud: leave colliderTriangleElementType unset.");
+  MOCHI_ERROR_RETURN(error);
+
+  // A sample at the edge of the contact range must still have vertices in its support.
+  auto const& pointCloudParams = reg.get<CPointCloudColliderParams const>(e);
+  real const contactRange =
+      pointCloudParams.radius +
+      reg.get<CContactParams const>(e).GetPenaltyThresholdDist(/*addPadding*/ true);
+  MOCHI_ERROR_IF_NOT(
+      rimlsParams.radius > contactRange,
+      error,
+      "IMLS collider radius must exceed the point-cloud radius plus the penalty threshold.");
+  MOCHI_ERROR_RETURN(error);
+
+  TriangularMesh const& mesh = *reg.get<CTriangularMesh const>(e).mesh;
+  reg.emplace_or_replace<CRimlsCollider>(
+      e,
+      rimlsParams,
+      mesh.GetNodeCoordinates(),
+      mesh.GetElementConnectivity(),
+      /*vertexNodes=*/Span<int const>{},
+      /*twoSided=*/true,
+      pointCloudParams.spatialHashLoadFactor);
+}
+
+static void EnableForSoft(
+    entt::registry& reg,
+    entt::entity e,
+    rimls::RimlsParams const& rimlsParams,
+    Error& error) {
+  bool const isRomOrNested = reg.any_of<TagRomActor, TagNestedSoftActor>(e);
+  MOCHI_ERROR_IF(
+      isRomOrNested, error, "IMLS colliders are not supported for ROM or nested soft actors.");
+  MOCHI_ERROR_RETURN(error);
+  bool const hasOtherSurface = reg.any_of<TagHasDeepFlowCollider, TagUseDeformableContactSkin>(e);
+  MOCHI_ERROR_IF(
+      hasOtherSurface,
+      error,
+      "IMLS colliders are not supported for soft actors with a deep flow or a contact skin.");
+  MOCHI_ERROR_RETURN(error);
+  auto const* colliderInfo = reg.try_get<CColliderInfo const>(e);
+  MOCHI_ERROR_IF_NOT(
+      colliderInfo && colliderInfo->type == ColliderType::Sdf,
+      error,
+      "IMLS colliders require a soft actor with ColliderType::Sdf.");
+  MOCHI_ERROR_RETURN(error);
+
+  // A sample at the edge of the contact range must still have vertices in its support.
+  real const contactRange =
+      reg.get<CContactParams const>(e).GetPenaltyThresholdDist(/*addPadding*/ true);
+  MOCHI_ERROR_IF_NOT(
+      rimlsParams.radius > contactRange,
+      error,
+      "IMLS collider radius must exceed the penalty threshold.");
+  MOCHI_ERROR_RETURN(error);
+
+  // The surface is the boundary of the tetrahedral mesh, on its boundary nodes only: interior nodes
+  // have no normal. Vertices are the boundary nodes in increasing order, so the DoF indices of a
+  // contact's Jacobian row stay sorted like its vertices.
+  TetrahedralMesh const& tetMesh = *reg.get<CTetrahedralMesh const>(e).mesh;
+  Span<Int3 const> const boundaryFaces = tetMesh.GetBoundaryFacesConnectivity();
+  MOCHI_ERROR_IF(boundaryFaces.empty(), error, "The tetrahedral mesh has no boundary faces.");
+  MOCHI_ERROR_RETURN(error);
+  Span<Real3 const> const nodeCoordinates = tetMesh.GetNodeCoordinates();
+  DynamicArray<int> vertexOfNode;
+  vertexOfNode.resize(isize(nodeCoordinates), -1);
+  for (Int3 const& face : boundaryFaces) {
+    for (int k = 0; k < 3; ++k) {
+      vertexOfNode[face[k]] = 0;
+    }
+  }
+  DynamicArray<int> vertexNodes;
+  DynamicArray<Real3> vertexPositions;
+  for (int node = 0; node < isize(vertexOfNode); ++node) {
+    if (vertexOfNode[node] >= 0) {
+      vertexOfNode[node] = isize(vertexNodes);
+      vertexNodes.push_back(node);
+      vertexPositions.push_back(nodeCoordinates[node]);
+    }
+  }
+  DynamicArray<Int3> triangles;
+  triangles.reserve(isize(boundaryFaces));
+  for (Int3 const& face : boundaryFaces) {
+    triangles.push_back(Int3{vertexOfNode[face[0]], vertexOfNode[face[1]], vertexOfNode[face[2]]});
+  }
+
+  // Same load factor as the default for point-cloud colliders.
+  real const spatialHashLoadFactor = PointCloudColliderParams{}.spatialHashLoadFactor;
+  reg.emplace_or_replace<CRimlsCollider>(
+      e,
+      rimlsParams,
+      MakeConstSpan(vertexPositions),
+      MakeConstSpan(triangles),
+      MakeConstSpan(vertexNodes),
+      /*twoSided=*/false,
+      spatialHashLoadFactor);
+}
+
+void Enable(
+    entt::registry& reg,
+    entt::entity e,
+    experimental::ImlsColliderParams const& params,
+    Error& error) {
+  bool const isShell = reg.all_of<TagShellActor>(e);
+  MOCHI_ERROR_IF_NOT(
+      isShell || reg.all_of<TagSoftActor>(e),
+      error,
+      "IMLS colliders are only supported for shell and soft actors.");
+  MOCHI_ERROR_RETURN(error);
+  MOCHI_ERROR_IF_NOT(
+      params.sigmaR > 0_r && params.sigmaN > 0_r,
+      error,
+      "IMLS collider sigmaR and sigmaN must be positive.");
+  MOCHI_ERROR_RETURN(error);
+
+  rimls::RimlsParams const rimlsParams{
+      .radius = params.radius, .sigmaR = params.sigmaR, .sigmaN = params.sigmaN};
+  MOCHI_ERROR_IF(
+      params.selfContact && params.selfContactExclusionRadius != 0_r &&
+          !(params.selfContactExclusionRadius > params.radius),
+      error,
+      "IMLS self-contact exclusion radius must exceed the support radius, or be 0 for the default.");
+  MOCHI_ERROR_RETURN(error);
+  if (isShell) {
+    EnableForShell(reg, e, rimlsParams, error);
+  } else {
+    EnableForSoft(reg, e, rimlsParams, error);
+  }
+  MOCHI_ERROR_RETURN(error);
+
+  auto& collider = reg.get<CRimlsCollider>(e);
+  collider.selfExclusionRadius = !params.selfContact ? 0_r
+      : params.selfContactExclusionRadius > 0_r      ? params.selfContactExclusionRadius
+                                                     : 2_r * params.radius;
+  // Shells measure the exclusion along their surface.
+  if (isShell && collider.selfExclusionRadius > 0_r) {
+    collider.ComputeGeodesicNeighborhoods(
+        reg.get<CTriangularMesh const>(e).mesh->GetElementConnectivity());
+  }
+  UpdateRimlsCollider(
+      reg.get<CFinalDisplacementRef<TimeStep::Current> const>(e),
+      reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(e),
+      collider);
+  // Contacts are positioned relative to their material point, which follows the material.
+  reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
+}
+} // namespace rimls_contact
+
+} // namespace mochi

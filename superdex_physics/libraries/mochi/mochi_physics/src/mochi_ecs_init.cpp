@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "mochi_rimls_contact.h"
 #include "mochi_ecs_init.h"
 #include "mochi_ecs_registry.h"
 
@@ -89,6 +90,7 @@ void ecs::InitializeOnce(entt::registry& reg) {
   soft::InitializeOnce(reg);
   shell::InitializeOnce(reg);
   point_cloud_contact::InitializeOnce(reg);
+  rimls_contact::InitializeOnce(reg);
   rod::InitializeOnce(reg);
 
   // Must come last: its post-restore systems read derived state rebuilt by other post-restore

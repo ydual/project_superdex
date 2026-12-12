@@ -198,6 +198,69 @@ void mochi::shell::AddExternalForces(
   }
 }
 
+// Batched operator of the gradient of the step energy wrt the previous step, for back-propagation.
+// Only inertia and mass damping depend on it. With GradTarget::Previous, the variable is the
+// stage-start displacement u₀; with GradTarget::PreviousDelta, it is the previous step's delta
+// Δx = dt·v₀, which only inertia reads. Both enter as -(their residual wrt u): InertiaWork is called
+// with the displacement and its target swapped, which negates its residual.
+template <typename TriElementT>
+[[nodiscard]] static ElOpFnType<shell::ShellStencilElement> MakeBatchedPreviousStepOp(
+    Span<TriElementT const> triElements,
+    real density,
+    Span<real const> predTarget,
+    Span<real const> stageStartDispl,
+    real dtStage,
+    real massDampingScale) {
+  constexpr int kBatchSize = kDefaultFemBatchSize;
+  constexpr int kStencilDofs = fem::kBendingStencilDofs;
+  constexpr int kTriangleDofs = shell::ShellTriangleElement::kNumDofs * shell::ShellTriangleElement::kSpaceDim;
+  real const dtfi2 = 1_r / Sqr(dtStage);
+  return [=](NdArray<int, kBatchSize> const& elemIndices,
+             Span<int const> indicesFlat,
+             fem::BatchElementVector<kBatchSize, shell::ShellStencilElement> const& displ,
+             BatchDouble<kBatchSize>* outEnergy,
+             fem::BatchElementVector<kBatchSize, shell::ShellStencilElement>* outRes,
+             fem::BatchElementMatrix<kBatchSize, shell::ShellStencilElement>* outDRes,
+             bool /*projectPsd*/) -> bool {
+    MOCHI_ASSERT_VERBOSE(
+        !outEnergy && !outDRes && outRes, "The previous-step gradient is a residual only.");
+    auto const triDisp = MakeConstSpan(displ).subspan(0, kTriangleDofs);
+    auto const triRes = MakeSpan(*outRes).subspan(0, kTriangleDofs);
+    auto gather = [&](Span<real const> values) {
+      fem::BatchElementVector<kBatchSize, shell::ShellTriangleElement> batch MOCHI_NO_INIT;
+      fem::GatherBatchElementVector<
+          kBatchSize,
+          shell::ShellTriangleElement,
+          fem::kSpaceDim3,
+          kStencilDofs>(indicesFlat, elemIndices, values, batch);
+      return batch;
+    };
+    auto const predTargetBatch = gather(predTarget);
+    bool out = fem::InertiaWork<kBatchSize>(
+        elemIndices,
+        triElements,
+        MakeConstSpan(predTargetBatch),
+        triDisp,
+        nullptr,
+        triRes,
+        density,
+        dtfi2);
+    if (!stageStartDispl.empty() && massDampingScale > 0_r) {
+      auto const stageStartBatch = gather(stageStartDispl);
+      out |= fem::InertiaWork<kBatchSize>(
+          elemIndices,
+          triElements,
+          MakeConstSpan(stageStartBatch),
+          triDisp,
+          nullptr,
+          triRes,
+          density,
+          massDampingScale);
+    }
+    return out;
+  };
+}
+
 void mochi::shell::AssembleBody(
     AssemblyParams const& params, // external parameter
     ecs::Included<TagShellActor>,
@@ -218,6 +281,43 @@ void mochi::shell::AssembleBody(
 
   // Inertia vanishes in quasistatic steps, whose time step is infinite.
   bool const hasInertia = IsFinite(intState.dtStage);
+
+  // Back-propagation targets other than the current state. A shell has no differentiable input.
+  auto const gradTarget = params.gradTarget;
+  if (gradTarget == GradTarget::CurrentInput || gradTarget == GradTarget::PreviousInput) {
+    MOCHI_ASSERT_VERBOSE(
+        !params.assemObj && params.assemRes && !params.assemDRes, "Invalid request");
+    outActorSnle.fullResidual.Resize(0);
+    return;
+  }
+  if (gradTarget == GradTarget::Previous || gradTarget == GradTarget::PreviousDelta) {
+    MOCHI_ASSERT_VERBOSE(
+        !params.assemObj && params.assemRes && !params.assemDRes, "Invalid request");
+    MOCHI_ASSERT_VERBOSE(
+        materialParams.stiffnessDampingCoefficient == 0_r,
+        "Differentiable shells do not support stiffness damping.");
+    outActorSnle.fullResidual.SetZero();
+    if (!hasInertia) {
+      return;
+    }
+    ColumnVector<real> const predTarget =
+        stageStartDispl.value + intState.dtStage * stageStartVel.value;
+    bool const withMassDamping = gradTarget == GradTarget::Previous;
+    auto op = MakeBatchedPreviousStepOp(
+        MakeConstSpan(femSurfDisc.femElements),
+        materialParams.density,
+        predTarget.GetConstSpan(),
+        withMassDamping ? stageStartDispl.value.GetConstSpan() : Span<real const>{},
+        intState.dtStage,
+        materialParams.massDampingCoefficient / intState.dtStage);
+    AssembleObjResDRes<ShellStencilElement>(
+        l2g,
+        nbs,
+        op,
+        currDispl.value,
+        AssemblyResults<real>{.outRes = AsView(outActorSnle.fullResidual), .params = params});
+    return;
+  }
 
   bool const hasMassDamping = materialParams.massDampingCoefficient > 0_r;
   bool const hasStiffnessDamping = materialParams.stiffnessDampingCoefficient > 0_r;

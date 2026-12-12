@@ -41,6 +41,7 @@
 #include "mochi_joint_friction.h"
 #include "mochi_query.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_scene_debugger.h"
 #include "mochi_shape.h"
@@ -1352,13 +1353,18 @@ ContactPairParamsOverride SceneImpl::GetContactPairParamsOverride(
 void SceneImpl::RestoreStatePair(StateHandle curr, StateHandle prev, Error& err) {
   MOCHI_ERROR_RETURN(err);
 
-  // Set the previous state, excluding adjoints.
+  // The time step taken from prev to curr, which curr holds: prev holds the step before it, such as
+  // the default time step before the first step.
   SReflect::TypeId excludeAdjoints[] = {attribute::HasAdjoint::GetTypeId()};
+  RestorePartialState(curr, /*releaseImmediately*/ false, excludeAdjoints, err);
+  MOCHI_ERROR_RETURN(err);
+  double const timeStepSec = _registry.ctx<CSceneTime const>().DeltaTime();
+
+  // Set the previous state, excluding adjoints.
   RestorePartialState(prev, /*releaseImmediately*/ false, excludeAdjoints, err);
   MOCHI_ERROR_RETURN(err);
 
-  // Advance time and pre-step ECS, to set TimeStep::Previous components.
-  auto timeStepSec = _registry.ctx<CSceneTime>().DeltaTime();
+  // Advance time by that step and pre-step ECS, as Step does, to set TimeStep::Previous components.
   _registry.ctx<CSceneTime>().Advance(timeStepSec);
   PreStepEcs(_registry);
 
@@ -1530,7 +1536,10 @@ void SceneImpl::PrepareBackPropagate(StateHandle stateNew, StateHandle stateOld,
     MOCHI_ERROR_RETURN(error);
   }
 
-  _registry.ctx<CStatePair>() = CStatePair{.stateNew = stateNew, .stateOld = stateOld};
+  _registry.ctx<CStatePair>() = CStatePair{
+      .stateNew = stateNew,
+      .stateOld = stateOld,
+      .timeStep = _registry.ctx<CSceneTime const>().DeltaTime()};
 
   PrepareBackPropagation(_registry);
   _registry.set<TagBackPropagationPrepared>();
@@ -1554,14 +1563,15 @@ void SceneImpl::BackPropagate(Error& error) {
   FindState(stateOld, error);
   MOCHI_ERROR_RETURN(error);
 
-  // Differentiable actors. Currently only rigid and articulated actors are supported.
+  // Differentiable actors. Currently only rigid, articulated, shell and soft actors are supported.
   MOCHI_FILO_STACK_ALLOCATOR(allocator, 100 * sizeof(entt::entity)); // Stack mem for 100 actors
   DynamicArray<entt::entity> actors(&allocator);
   actors.reserve(GetNumActors()); // Conservative
   bool allActorsValid = true;
   ForEachActor([&](Actor* actor) {
     allActorsValid &=
-        (actor->GetType() == ActorType::Rigid || actor->GetType() == ActorType::Articulated);
+        (actor->GetType() == ActorType::Rigid || actor->GetType() == ActorType::Articulated ||
+         actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft);
     if (!allActorsValid) {
       return;
     }
@@ -1569,8 +1579,40 @@ void SceneImpl::BackPropagate(Error& error) {
       actors.push_back(GetEntity(_registry, actor->GetHandle(), ErrorAssert{}));
     }
   });
-  MOCHI_ERROR_IF(!allActorsValid, error, "All actors must be rigid or articulated");
+  MOCHI_ERROR_IF(
+      !allActorsValid, error, "All actors must be rigid, articulated, shell or soft actors");
   MOCHI_ERROR_RETURN(error);
+  for (entt::entity const e : actors) {
+    bool const isDeformable = _registry.any_of<TagShellActor, TagSoftActor>(e);
+    MOCHI_ERROR_IF(
+        isDeformable && DeformableUsesFrictionAnchors(_registry, e) &&
+            !SupportsDeformableFrictionAnchors(_registry, e),
+        error,
+        "Back-propagation through the elasto-plastic friction of shell and soft actors is only "
+        "supported on IMLS colliders, static colliders and rigid bodies, without contact skin. Set "
+        "ContactParams::preferElastoPlasticFriction = false on the actor.");
+    MOCHI_ERROR_RETURN(error);
+    auto const* rimls = _registry.try_get<CRimlsCollider const>(e);
+    MOCHI_ERROR_IF(
+        rimls && rimls->selfExclusionRadius > 0_r,
+        error,
+        "Back-propagation through IMLS self-contact is not supported. Set "
+        "ImlsColliderParams::selfContact = false.");
+    MOCHI_ERROR_RETURN(error);
+    MOCHI_ERROR_IF(
+        !isDeformable && UsesRimlsFrictionAnchors(_registry, e),
+        error,
+        "Back-propagation through the elasto-plastic friction of rigid and articulated actors with "
+        "IMLS colliders is not supported. Set ContactParams::preferElastoPlasticFriction = false "
+        "on the actor.");
+    MOCHI_ERROR_RETURN(error);
+    MOCHI_ERROR_IF(
+        (_registry.any_of<TagShellActor, TagSoftActor>(e) && UsesRecentering(_registry, e)),
+        error,
+        "Back-propagation through the recentering of shell and soft actors is not supported. Set "
+        "RecenteringParams::useRecentering = false on the actor.");
+    MOCHI_ERROR_RETURN(error);
+  }
 
   // Enforce scheduler binding to this thread, for parallel work.
   ScopedSchedulerBinding schedulerBinding(this);
@@ -1592,6 +1634,8 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Current>, _registry, e);
 
@@ -1630,6 +1674,8 @@ void SceneImpl::BackPropagate(Error& error) {
 
     ecs::TryInvokeOnEntity(rigid::ShiftDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ShiftDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ShiftDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ShiftDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
 
     _registry.get<CDiffStateGrad>(e).value = _registry.get<CDiffContainerState const>(e);
   });
@@ -1654,6 +1700,8 @@ void SceneImpl::BackPropagate(Error& error) {
   ParallelForEach("UpdateAdjointsStep3", actors, 1, [&](entt::entity e) {
     ecs::TryInvokeOnEntity(rigid::ProjectDerivedStateGradient, _registry, e);
     ecs::TryInvokeOnEntity(articulated::compound::ProjectDerivedStateGradient, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagShellActor>, _registry, e);
+    ecs::TryInvokeOnEntity(ProjectDeformableDerivedStateGradient<TagSoftActor>, _registry, e);
     ecs::TryInvokeOnEntity<ecs::policy::AllowReadWriteSameComponent>(
         articulated::compound::ProjectContactForceAdjoints<GradTarget::Previous>, _registry, e);
 
@@ -3554,6 +3602,10 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
       return;
     } else if (actor->GetType() == ActorType::Articulated) {
       articulated::compound::ValidateDifferentiabilitySupport(reg, e, error);
+    } else if (actor->GetType() == ActorType::Shell) {
+      ValidateShellDifferentiabilitySupport(reg, e, error);
+    } else if (actor->GetType() == ActorType::Soft) {
+      ValidateSoftDifferentiabilitySupport(reg, e, error);
     } else {
       MOCHI_ERROR_SET(error, "Actor type is not differentiable.");
     }
@@ -3578,6 +3630,8 @@ void MakeSceneDifferentiableInternal(Scene* scene, Error& error) {
     } else if (actor->GetType() == ActorType::Rigid) {
       // Handle rigid actor
       InitDifferentiableRigidActor(reg, e, reg.all_of<TagArticulatedLinkActor>(e));
+    } else if (actor->GetType() == ActorType::Shell || actor->GetType() == ActorType::Soft) {
+      InitDifferentiableDeformableActor(reg, e);
     } else {
       // Handle articulated actor
       MOCHI_ASSERT(actor->GetType() == ActorType::Articulated);
