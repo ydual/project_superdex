@@ -3260,7 +3260,7 @@ void diffsim::SetArticulatedPoseFromJointsBackward(
   int const linkDofs = RigidSize::kDAll * jacobian.NumLinks();
   RowMatrix<real> denseJacobian(linkDofs, jacobian.NumDofs());
   jacobian.ToDense(denseJacobian);
-  auto const dt = static_cast<real>(reg.ctx<CSceneTime const>().DeltaTime());
+  auto const dt = BackPropagatedTimeStep(reg);
   ColumnVector<real> linkVelocityGrad(
       dt * reg.get<CDiffDerivedStepGrad const>(e).value.BottomRows(linkDofs));
   DynamicArray<real> jointVelocity(outGrad.Rows());
@@ -3430,7 +3430,7 @@ void diffsim::SetNodeVelocitiesLocalBackward(
       error,
       "outGradVelocities size must equal GetNumDofs().");
   MOCHI_ERROR_RETURN(error);
-  auto const dt = static_cast<real>(reg.ctx<CSceneTime const>().DeltaTime());
+  auto const dt = BackPropagatedTimeStep(reg);
   AsView(outGradVelocities) = reg.get<CDiffDerivedStepGrad const>(e).value;
   AsView(outGradVelocities) *= dt;
 }
@@ -3456,7 +3456,7 @@ void diffsim::SetArticulatedJointVelocitiesBackward(
   //
   // 2. Controller path (if pose controller exists): v sets target_old = target_current - dt * v,
   //    so dL/dv += -dt · dL/d(target_old).
-  auto const dt = static_cast<real>(reg.ctx<CSceneTime const>().DeltaTime());
+  auto const dt = BackPropagatedTimeStep(reg);
   auto const& derivedStepGrad = reg.get<CDiffDerivedStepGrad const>(e);
   auto const& jacobian = reg.get<CArticulatedJacobian const>(e).value;
 
@@ -3496,7 +3496,7 @@ void diffsim::SetVelocityBackward(
 
   // SetVelocity sets the rigid body velocity v = (v_com, ω). The velocity determines the
   // derived step Δx = v · dt. Therefore: dL/dv = dt · dL/dΔx.
-  auto const dt = static_cast<real>(reg.ctx<CSceneTime const>().DeltaTime());
+  auto const dt = BackPropagatedTimeStep(reg);
   auto const& derivedStepGrad = reg.get<CDiffDerivedStepGrad const>(e);
 
   // Linear velocity gradient: first RigidSize::kDTrans components.

@@ -231,6 +231,55 @@ TEST_F(SoftGradient, SlideOnImlsSlab) {
   }
 }
 
+// A block thrown with a velocity at the scene's creation, before its first step, and stepped with a
+// time step other than the scene's default. Its nodes move by the velocity times the sum of the
+// time steps, so the gradient of a node position wrt a uniform velocity is that sum. Back-propagation
+// leaves the scene in the state before the first step, whose time step is the default, not that of
+// the first step.
+TEST_F(SoftGradient, InitialVelocityWithTimeStepOtherThanDefault) {
+  Actor* block = CreateBlock(Int3{1, 1, 1}, Real3{0.1_r, 0.1_r, 0.1_r}, Real3{0_r, 1_r, 0_r});
+  MakeDifferentiable();
+  int const numDofs = block->GetNumDofs();
+  std::vector<real> velocities(static_cast<size_t>(numDofs), 0_r);
+  for (int i = 0; i < numDofs; i += 3) {
+    velocities[static_cast<size_t>(i)] = 0.5_r;
+  }
+  block->SetNodeVelocitiesLocal(velocities, test::ExpectOK{});
+  real constexpr kTimeSteps[] = {0.004_r, 0.004_r};
+  std::vector<StateHandle> states = {_scene->CaptureState(test::ExpectOK{})};
+  for (real const timeStep : kTimeSteps) {
+    _scene->Step(timeStep);
+    states.push_back(_scene->CaptureState(test::ExpectOK{}));
+  }
+  MOCHI_DEFER({
+    for (StateHandle const state : states) {
+      _scene->ReleaseState(state);
+    }
+  });
+
+  // Loss: the x coordinate of node 0.
+  ResetBackPropagation(_scene, test::ExpectOK{});
+  for (int i = isize(kTimeSteps) - 1; i >= 0; --i) {
+    PrepareBackPropagate(
+        _scene, states[static_cast<size_t>(i + 1)], states[static_cast<size_t>(i)],
+        test::ExpectOK{});
+    if (i == isize(kTimeSteps) - 1) {
+      std::vector<real> weights(static_cast<size_t>(numDofs), 0_r);
+      weights[0] = 1_r;
+      GetNodePositionsLocalBackward(block, weights, test::ExpectOK{});
+    }
+    BackPropagate(_scene, test::ExpectOK{});
+  }
+  // The gradient wrt a uniform velocity along x.
+  std::vector<real> grad(static_cast<size_t>(numDofs));
+  SetNodeVelocitiesLocalBackward(block, grad, test::ExpectOK{});
+  real gradUniform = 0_r;
+  for (int i = 0; i < numDofs; i += 3) {
+    gradUniform += grad[static_cast<size_t>(i)];
+  }
+  EXPECT_NEAR(gradUniform, kTimeSteps[0] + kTimeSteps[1], 1e-9_r);
+}
+
 TEST_F(SoftGradient, RejectsStiffnessDamping) {
   Actor* block = CreateBlock(Int3{1, 1, 1}, Real3{0.1_r, 0.1_r, 0.1_r}, Real3{0_r, 1_r, 0_r});
   SoftMaterialParams material = block->GetSoftMaterialParams(test::ExpectOK{});

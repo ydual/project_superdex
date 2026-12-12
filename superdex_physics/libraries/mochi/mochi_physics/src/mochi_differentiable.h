@@ -43,11 +43,18 @@ struct TagDifferentiableScene {};
 // Tag set by PrepareBackPropagate and cleared by BackPropagate.
 struct TagBackPropagationPrepared {};
 
-// Stores the state pair restored by PrepareBackPropagate.
+// Stores the state pair restored by PrepareBackPropagate, and the time step taken from the old state
+// to the new one. BackPropagate leaves the scene in the old state, whose CSceneTime holds the time
+// step before it instead, such as the default time step before the first step.
 struct CStatePair {
   StateHandle stateNew;
   StateHandle stateOld;
+  double timeStep = 0.0;
 };
+
+// The time step of the last step prepared for back-propagation, which maps the gradients wrt the
+// derived step of the old state, Δx = v dt, to gradients wrt its velocities v.
+[[nodiscard]] real BackPropagatedTimeStep(entt::registry const& reg);
 
 // Tag to denote a constraint with differentiable input (e.g. pose controller).
 struct TagConstraintWithDifferentiableInput {};

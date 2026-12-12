@@ -1352,13 +1352,18 @@ ContactPairParamsOverride SceneImpl::GetContactPairParamsOverride(
 void SceneImpl::RestoreStatePair(StateHandle curr, StateHandle prev, Error& err) {
   MOCHI_ERROR_RETURN(err);
 
-  // Set the previous state, excluding adjoints.
+  // The time step taken from prev to curr, which curr holds: prev holds the step before it, such as
+  // the default time step before the first step.
   SReflect::TypeId excludeAdjoints[] = {attribute::HasAdjoint::GetTypeId()};
+  RestorePartialState(curr, /*releaseImmediately*/ false, excludeAdjoints, err);
+  MOCHI_ERROR_RETURN(err);
+  double const timeStepSec = _registry.ctx<CSceneTime const>().DeltaTime();
+
+  // Set the previous state, excluding adjoints.
   RestorePartialState(prev, /*releaseImmediately*/ false, excludeAdjoints, err);
   MOCHI_ERROR_RETURN(err);
 
-  // Advance time and pre-step ECS, to set TimeStep::Previous components.
-  auto timeStepSec = _registry.ctx<CSceneTime>().DeltaTime();
+  // Advance time by that step and pre-step ECS, as Step does, to set TimeStep::Previous components.
   _registry.ctx<CSceneTime>().Advance(timeStepSec);
   PreStepEcs(_registry);
 
@@ -1530,7 +1535,10 @@ void SceneImpl::PrepareBackPropagate(StateHandle stateNew, StateHandle stateOld,
     MOCHI_ERROR_RETURN(error);
   }
 
-  _registry.ctx<CStatePair>() = CStatePair{.stateNew = stateNew, .stateOld = stateOld};
+  _registry.ctx<CStatePair>() = CStatePair{
+      .stateNew = stateNew,
+      .stateOld = stateOld,
+      .timeStep = _registry.ctx<CSceneTime const>().DeltaTime()};
 
   PrepareBackPropagation(_registry);
   _registry.set<TagBackPropagationPrepared>();

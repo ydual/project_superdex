@@ -823,6 +823,14 @@ void mochi::EmplaceConstraintDifferentiabilityComponents(entt::registry& reg, en
   reg.emplace<CConstraintGlobalInputSparsityCache>(e);
 }
 
+real mochi::BackPropagatedTimeStep(entt::registry const& reg) {
+  auto const* statePair = reg.try_ctx<CStatePair const>();
+  double const timeStep = statePair && statePair->timeStep > 0.0
+      ? statePair->timeStep
+      : reg.ctx<CSceneTime const>().DeltaTime();
+  return static_cast<real>(timeStep);
+}
+
 void mochi::ResetBackPropagationContainers(
     CDiffStateGrad& outGradState,
     CDiffDerivedStepGrad& outGradDerivedStep,
