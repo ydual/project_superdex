@@ -670,6 +670,7 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
   MOCHI_PROFILE_SCOPE();
   auto const& simParams = reg.ctx<CSimulationParams const>();
   DynamicArray<Real3> wBar;
+  DynamicArray<Real3> gBar;
   for (entt::entity const e : actors) {
     if (!reg.any_of<TagShellActor, TagSoftActor>(e)) {
       continue;
@@ -717,16 +718,23 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
         return;
       }
       ContactParams const params = GetContactPairParams(reg, e, collider);
-      AdvanceAnchorOffsetsVjp(
-          result,
-          params,
-          MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
-          MakeSpan(wBar));
-
       bool const rigidCollider = IsDynamicRigidCollider(reg, collider);
       auto const [rimls, frozen] = rigidCollider
           ? std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>{}
           : FindFrozenRimlsContacts(reg, e, collider);
+      // The friction normal of a sliding anchor on a RIMLS surface is that of the surface, at the
+      // stage start with explicit normals, as in differentiable scenes, and at the end of the step
+      // otherwise: both move with the state. The normals of static colliders and rigid bodies are
+      // held fixed, which is exact on planes.
+      bool const rimlsNormal = rimls != nullptr;
+      bool const normalAtStageStart = simParams.experimentalEval.explicitNormals;
+      gBar.resize_noinit(rimlsNormal ? numContacts : 0);
+      AdvanceAnchorOffsetsVjp(
+          result,
+          params,
+          MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
+          MakeSpan(wBar),
+          MakeSpan(gBar));
       VMatrix3x3r const colliderFromColliding =
           DeformableColliderFromColliding<TimeStep::Current>(reg, e, collider);
       VMatrix3x3r const colliderFromCollidingStageStart =
@@ -764,6 +772,7 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
           activeGrad->grads[anchor] += wBar[i];
         }
         // dw/dx = R, dw/dx0 = -R, and the stage-start terms of the material point.
+        Real3 gradSample = wBar[i];
         Real3 gradSampleStageStart = -wBar[i];
         if (rimls) {
           RimlsStageStartJacobian const* jacobian = frozen->FindStageStartJacobian(sample);
@@ -777,6 +786,17 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
               AsView(*colliderGradCurr),
               AsView(*colliderGradPrev));
         }
+        if (rimlsNormal) {
+          Real3 const gradNormal = AddRimlsGradientAdjoint(
+              reg,
+              e,
+              collider,
+              sample,
+              normalAtStageStart,
+              gBar[i],
+              normalAtStageStart ? AsView(*colliderGradPrev) : AsView(*colliderGradCurr));
+          (normalAtStageStart ? gradSampleStageStart : gradSample) += gradNormal;
+        }
         if (rigidCollider) {
           Vec4r const g = ToSimd(wBar[i]);
           rigidFrame->AddAdjoint(ToSimd(result.posColliding[i]), g, AsView(*rigidGradCurr));
@@ -787,7 +807,7 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
             reg,
             e,
             sample,
-            ToReal3(DotVecMat3x3(ToSimd(wBar[i]), colliderFromColliding)),
+            ToReal3(DotVecMat3x3(ToSimd(gradSample), colliderFromColliding)),
             gradCurr);
         deformable::AddAtContactSample(
             reg,

@@ -309,14 +309,18 @@ void mochi::AdvanceAnchorOffsetsVjp(
     ContactDetectionResult const& contactQuery,
     ContactParams const& params,
     ContactEvalConfig const& config,
-    Span<Real3> inOutAdjoint) {
+    Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint) {
   MOCHI_PROFILE_SCOPE();
   MOCHI_ASSERT_VERBOSE(isize(inOutAdjoint) == isize(contactQuery.sampleIndices));
+  MOCHI_ASSERT_VERBOSE(
+      outSdfGradAdjoint.empty() || outSdfGradAdjoint.size() == inOutAdjoint.size());
   ForEachAnchorAdvanceBatch(
       contactQuery, params, config, [&](auto batchSize, int s, auto const&... inputs) {
         int constexpr N = decltype(batchSize)::value;
         ComputeBatchAnchorOffsetsVjp<N>(
             inOutAdjoint.subspan(s, N),
+            outSdfGradAdjoint.empty() ? Span<Real3>{} : outSdfGradAdjoint.subspan(s, N),
             MakeConstSpan(contactQuery.anchorOffset).subspan(s, N),
             inputs...);
       });

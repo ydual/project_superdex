@@ -2017,14 +2017,16 @@ MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturn(
   return scale * displacement;
 }
 
-// Vector-Jacobian product of ComputeBatchAnchorRadialReturn in the displacement, with the friction
-// normal held fixed: (dR/dw)^T adjoint (see ComputeBatchAnchorOffsetsVjp).
+// Vector-Jacobian product of ComputeBatchAnchorRadialReturn: (dR/dw)^T adjoint, and in
+// outNormalAdjoint (dR/dn)^T adjoint, that in the unit friction normal n (see
+// ComputeBatchAnchorOffsetsVjp).
 template <int kBatchSize>
 MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
     BatchReal3<kBatchSize> const& adjoint,
     BatchReal3<kBatchSize> const& displacement,
     BatchReal3<kBatchSize> const& normal,
-    BatchReal<kBatchSize> const& preslidingDisplacement) {
+    BatchReal<kBatchSize> const& preslidingDisplacement,
+    BatchReal3<kBatchSize>& outNormalAdjoint) {
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
   V3 const slipT = ProjectToTangentPlane<kBatchSize>(displacement, normal);
@@ -2034,6 +2036,9 @@ MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
   // Derivative of the scale on the slip branch, (w . adjoint) / |u|^2 u, zero while sticking.
   V radial = Dot(displacement, adjoint) * (invClampedSlipTNorm * invClampedSlipTNorm);
   radial &= slipTNorm > preslidingDisplacement;
+  // On the slip branch, |u|^2 = |w|^2 - (w . n)^2 for a unit n, so the scale delta / |u| changes
+  // with n by delta (w . n) / |u|^3 w, and R by that times w.
+  outNormalAdjoint = (scale * radial * Dot(displacement, normal)) * displacement;
   return scale * (adjoint - radial * slipT);
 }
 
@@ -2134,15 +2139,22 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsets(
  * - stick (|u| <= presliding displacement): zBar
  * - slip: (presliding displacement / |u|) (zBar - ((w . zBar) / |u|^2) u)
  * - lost anchor (see @ref AdvanceAnchorOffsets): zero
- * The friction normal is held fixed. R depends on p, p0 and z only through w, so wBar is the
- * adjoint of p and z, and -wBar that of p0. The inputs are those of @ref ComputeBatchAnchorOffsets.
+ * R depends on p, p0 and z only through w, so wBar is the adjoint of p and z, and -wBar that of p0.
+ * On the slip branch, R also depends on the friction normal n, through u. When the normal is that
+ * of the collider, n = g / |g| with g its SDF gradient (distanceGrad, or distanceGradStageStart
+ * with explicit normals), outSdfGradAdjoint receives the adjoint of g, (dR/dg)^T zBar, which the
+ * caller maps to the state that g depends on: zero on a plane, but not on a curved surface that
+ * moves, such as a RIMLS surface. It is zero for contacts that stick, lose their anchor, or use the
+ * normal of the colliding body. The inputs are those of @ref ComputeBatchAnchorOffsets.
  *
  * @param[in,out] inOutAdjoint zBar on input, wBar on output.
+ * @param[out] outSdfGradAdjoint Optional (empty to skip): adjoint of the SDF gradient g.
  * @param[in] anchorOffset Anchor offsets of the contact points at stage start.
  */
 template <int kBatchSize>
 MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
     Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint,
     Span<Real3 const> anchorOffset,
     Span<real const> distance,
     Span<Real3 const> distanceGrad,
@@ -2155,6 +2167,7 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
     bool isSdfGradUnitary,
     bool isNormalCollidingUnitary) {
   MOCHI_ASSERT_VERBOSE(inOutAdjoint.size() == kBatchSize);
+  MOCHI_ASSERT_VERBOSE(outSdfGradAdjoint.empty() || outSdfGradAdjoint.size() == kBatchSize);
 
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
@@ -2162,6 +2175,9 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
   // Without Coulomb friction, contacts lose their anchors.
   if (params.coulombFrictionCoefficient <= 0_r) {
     StoreTransposed<kBatchSize>(&inOutAdjoint[0][0], V3{});
+    if (!outSdfGradAdjoint.empty()) {
+      StoreTransposed<kBatchSize>(&outSdfGradAdjoint[0][0], V3{});
+    }
     return;
   }
 
@@ -2185,12 +2201,35 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
       isNormalCollidingUnitary);
   V3 zBar MOCHI_NO_INIT;
   LoadTransposed<kBatchSize>(&inOutAdjoint[0][0], zBar);
+  V3 nBar MOCHI_NO_INIT;
   V3 wBar = ComputeBatchAnchorRadialReturnVjp<kBatchSize>(
-      zBar, displacement, normal, V{params.preslidingDisplacement});
+      zBar, displacement, normal, V{params.preslidingDisplacement}, nBar);
   for (int k = 0; k < 3; ++k) {
     wBar[k] &= keep;
   }
   StoreTransposed<kBatchSize>(&inOutAdjoint[0][0], wBar);
+  if (outSdfGradAdjoint.empty()) {
+    return;
+  }
+  // n = g / |g| (see ComputeBatchDissipationNormal): gBar = (I - n n^T) nBar / |g|. A unit g is
+  // taken as is, and a near-zero one gives no normal.
+  V3 gBar{};
+  bool const useColliderNormal = params.frictionWithColliderNormal || !config.validCollidingNormals;
+  if (useColliderNormal) {
+    V3 sdfGrad MOCHI_NO_INIT;
+    LoadTransposed<kBatchSize>(
+        config.explicitNormals ? &distanceGradStageStart[0][0] : &distanceGrad[0][0], sdfGrad);
+    V const norm = Norm(sdfGrad);
+    gBar = isSdfGradUnitary
+        ? nBar
+        : (nBar - Dot(nBar, normal) * normal) *
+            (V{1_r} / Max(norm, V{std::numeric_limits<real>::min()}));
+    V const valid = keep & (norm >= V{100_r * kDefaultNearEqualEpsilon<real>});
+    for (int k = 0; k < 3; ++k) {
+      gBar[k] &= valid;
+    }
+  }
+  StoreTransposed<kBatchSize>(&outSdfGradAdjoint[0][0], gBar);
 }
 
 /**
@@ -2232,12 +2271,15 @@ void AdvanceAnchorOffsets(
  * @param[in] config Contact evaluation configuration of @ref AdvanceAnchorOffsets.
  * @param[in,out] inOutAdjoint Adjoint per contact: of the advanced offset on input, of the
  * displacement from the anchor on output.
+ * @param[out] outSdfGradAdjoint Optional (empty to skip), per contact: adjoint of the SDF gradient
+ * that gives the friction normal (see @ref ComputeBatchAnchorOffsetsVjp).
  */
 void AdvanceAnchorOffsetsVjp(
     ContactDetectionResult const& contactQuery,
     ContactParams const& params,
     ContactEvalConfig const& config,
-    Span<Real3> inOutAdjoint);
+    Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint = {});
 
 /**
  * @brief Sums of the collision response of contact points and of its moments about a reference

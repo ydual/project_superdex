@@ -860,6 +860,72 @@ void FreezeRimlsContacts(
   }
 }
 
+Real3 AddRimlsGradientAdjoint(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    bool stageStart,
+    Real3 const& gBar,
+    ColumnVectorView<real> outGrad) {
+  real const gBarNorm = Norm(gBar);
+  if (gBarNorm == 0_r) {
+    return {};
+  }
+  auto const& rimls = reg.get<CRimlsCollider const>(collider);
+  rimls::RimlsMesh const& mesh = stageStart ? rimls.meshStageStart : rimls.mesh;
+  SpatialHashTable const& hashTable = stageStart ? rimls.hashTableStageStart : rimls.hashTable;
+  Real3 const x = stageStart
+      ? GetRimlsSampleFrame<TimeStep::StageStart>(reg, colliding, collider)(sample)
+      : GetRimlsSampleFrame<TimeStep::Current>(reg, colliding, collider)(sample);
+  // The candidates of x serve both evaluations: Evaluate leaves out those beyond the radius.
+  DynamicArray<int> candidates;
+  hashTable.IteratePointsNearPosition(
+      x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  RimlsSelfSample selfSample;
+  rimls.ExcludeSelfNeighborhood(
+      candidates, GetRimlsSelfSample(reg, colliding, collider, sample, selfSample));
+  std::sort(candidates.begin(), candidates.end());
+  real distance = 0_r;
+  Real3 grad;
+  if (candidates.empty() ||
+      !mesh.Evaluate(x, MakeConstSpan(candidates), rimls.params, distance, grad)) {
+    return {};
+  }
+  real const side = (rimls.twoSided && distance < 0_r) ? -1_r : 1_r;
+  // Central differences along gBar, of a step small against the support radius, over which the
+  // surface varies.
+  real const h = (sizeof(real) == sizeof(float) ? 1e-3_r : 1e-6_r) * rimls.params.radius;
+  Real3 const direction = gBar / gBarNorm;
+  real const scale = side * gBarNorm / (2_r * h);
+  DynamicArray<int> vertices[2];
+  DynamicArray<Real3> vertexGrads[2];
+  Real3 grads[2];
+  for (int k = 0; k < 2; ++k) {
+    Real3 const xk = x + (k == 0 ? h : -h) * direction;
+    if (!mesh.Evaluate(
+            xk,
+            MakeConstSpan(candidates),
+            rimls.params,
+            distance,
+            grads[k],
+            &vertices[k],
+            &vertexGrads[k])) {
+      return {};
+    }
+  }
+  for (int k = 0; k < 2; ++k) {
+    real const sign = k == 0 ? scale : -scale;
+    for (int j = 0; j < isize(vertices[k]); ++j) {
+      int const offset = kSpaceDim3 * rimls.VertexNode(vertices[k][j]);
+      for (int c = 0; c < kSpaceDim3; ++c) {
+        outGrad[offset + c] += sign * vertexGrads[k][j][c];
+      }
+    }
+  }
+  return scale * (grads[0] - grads[1]);
+}
+
 void RebaseRimlsFrictionAnchors(entt::registry& reg, entt::entity colliding) {
   auto rebase = [&](auto* collisions) {
     if (!collisions) {

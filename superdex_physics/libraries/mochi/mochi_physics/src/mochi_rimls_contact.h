@@ -418,6 +418,27 @@ bool AssembleRimlsStageStartGradient(
     ColumnVectorView<real> outPrev);
 
 /**
+ * @brief Back-propagates an adjoint gBar of the RIMLS gradient g = ∂d/∂x of a frozen contact, at
+ * the end of the step or at its stage start: g depends on the position x of the sample and on the
+ * positions p_j of the vertices of the surface at that time, so gBar . g has gradient H gBar wrt
+ * x, with H = ∂g/∂x, and (∂(∂d/∂p_j)/∂x) gBar wrt p_j. Both are directional derivatives along
+ * gBar, which it evaluates by central differences of the distance gradients. Adds the gradient wrt
+ * the vertices to outGrad, in the DoFs of the collider, and returns that wrt x, in the frame of the
+ * collider. On a two-sided surface, the contact gradient is that of |d|, which flips g below the
+ * surface.
+ *
+ * @note The surfaces must hold the states of the step, as when its contacts are frozen.
+ */
+[[nodiscard]] Real3 AddRimlsGradientAdjoint(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int sample,
+    bool stageStart,
+    Real3 const& gBar,
+    ColumnVectorView<real> outGrad);
+
+/**
  * @brief Re-expresses the positions of the contacts of an actor with RIMLS surfaces relative to the
  * material points that the contacts will have in the next step, those of the surface at their
  * current positions, so that the friction anchors that UpdateFrictionAnchors computes from them

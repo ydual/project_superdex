@@ -371,6 +371,45 @@ TEST_F(SoftGradient, ElastoPlasticFrictionOnImlsSlab) {
   }
 }
 
+// As TiltedBlockOnImlsSlab, with elasto-plastic friction: both actors have IMLS colliders, so the
+// anchors of each are on the IMLS surface of the other, and those of the slab on the surface of the
+// block, which turns. Anchors that slide are pulled back to the presliding displacement in the
+// plane of the stage-start normal of the surface, which moves with the stage-start state. Finite
+// differences agree with the gradient to 2e-4; with the normal held fixed, they disagreed by 12%
+// and 4%.
+TEST_F(SoftGradient, ElastoPlasticFrictionBetweenImlsSurfaces) {
+  test::CreateGroundPlane(_mochiContext, _scene);
+  Actor* slab =
+      CreateBlock(Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r}, true);
+  Actor* block = CreateBlock(
+      Int3{3, 3, 3},
+      Real3{0.09_r, 0.09_r, 0.09_r},
+      Real3{-0.06_r, 0.104_r, -0.04_r},
+      true,
+      1e5_r,
+      Quaternion::FromRotationVector(Real3{0.25_r, 0_r, 0.35_r}));
+  for (Actor* actor : {slab, block}) {
+    ContactParams contact = actor->GetContactParams(test::ExpectOK{});
+    contact.preferElastoPlasticFriction = true;
+    contact.preslidingDisplacement = 2e-3_r;
+    actor->SetContactParams(contact, test::ExpectOK{});
+  }
+  MakeDifferentiable();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  Settle(10);
+  auto const rollout = InitialVelocityRollout(block, SlideField(block));
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  for (real const fdStep : {1e-4_r, 1e-5_r}) {
+    for (real const theta : {0.02_r, 0.5_r}) {
+      _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+      ExpectMatch(Run(block, rollout, {theta}, fdStep), 2e-4_r);
+    }
+  }
+}
+
 // A block on a moving rigid plate with elasto-plastic friction: see CheckFrictionOnMovingRigidPlate.
 TEST_F(SoftGradient, ElastoPlasticFrictionOnMovingRigidPlate) {
   CheckFrictionOnMovingRigidPlate(/*elastoPlastic*/ true);
