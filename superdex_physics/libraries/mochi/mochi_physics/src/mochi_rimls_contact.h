@@ -30,6 +30,7 @@
 #include <mochi_physics/mochi_physics_experimental.h>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 
 namespace mochi {
@@ -92,6 +93,19 @@ struct RimlsStageStartJacobian {
   [[nodiscard]] int NumColumns() const {
     return kSpaceDim3 * (1 + isize(vertices));
   }
+};
+
+/**
+ * @brief A sample of the actor of a RIMLS surface with self-contact, which does not see the surface
+ * around itself (see CRimlsCollider::ExcludeSelfNeighborhood): its position at rest and, on a shell,
+ * the vertices of its triangle, from which the geodesic distances to the other vertices start.
+ */
+struct RimlsSelfSample {
+  static int constexpr kMaxCorners = 4;
+  Real3 restPosition = {};
+  std::array<int, kMaxCorners> corners = {};
+  // 0 for straight-line distances.
+  int numCorners = 0;
 };
 
 struct CRimlsCollider : NoCopy {
@@ -159,30 +173,50 @@ struct CRimlsCollider : NoCopy {
       Real3 const& positionStageStart,
       DynamicArray<int>& outVertices,
       DynamicArray<real>& outWeights,
-      Real3 const* selfRestPosition = nullptr) const;
+      RimlsSelfSample const* selfSample = nullptr) const;
 
   /// @brief Like @ref MaterialPoint, on the surface of the state that mesh holds.
   bool MaterialPointOnScratch(
       Real3 const& position,
       DynamicArray<int>& outVertices,
       DynamicArray<real>& outWeights,
-      Real3 const* selfRestPosition = nullptr) const;
+      RimlsSelfSample const* selfSample = nullptr) const;
 
   // With self-contact, the distance at rest within which a sample of the actor does not see its own
   // surface (see ImlsColliderParams::selfContact), and 0 without.
   real selfExclusionRadius = 0_r;
 
+  // On shells with self-contact, the distances along the edges of the rest mesh between the
+  // vertices less than selfExclusionRadius apart along them, in CSR format: those from vertex i
+  // are at [geodesicOffsets[i], geodesicOffsets[i + 1]), sorted by vertex. Empty without.
+  DynamicArray<int> geodesicOffsets;
+  DynamicArray<int> geodesicVertices;
+  DynamicArray<real> geodesicDistances;
+
+  /// @brief Computes geodesicOffsets, geodesicVertices and geodesicDistances: Dijkstra's algorithm
+  /// over the edges of the triangles, at rest, from each vertex up to selfExclusionRadius.
+  void ComputeGeodesicNeighborhoods(Span<Int3 const> triangles);
+
+  /// @brief The distance along the rest mesh from a vertex to another (see geodesicOffsets), or
+  /// infinity if not less than selfExclusionRadius.
+  [[nodiscard]] real GeodesicDistance(int from, int to) const;
+
+  /// @brief Whether a vertex is near a sample of the actor itself at rest: within
+  /// selfExclusionRadius of it, along the surface from the corners of its triangle on shells (the
+  /// distance to a corner plus the distance along the mesh from it), and in a straight line
+  /// otherwise.
+  [[nodiscard]] bool IsInSelfNeighborhood(int vertex, RimlsSelfSample const& sample) const;
+
   /// @brief Removes from candidates, the vertices near a sample of the actor itself, the vertices
-  /// within selfExclusionRadius of the rest position of the sample. Does nothing if
-  /// selfRestPosition is null, for samples of other actors.
-  void ExcludeSelfNeighborhood(DynamicArray<int>& candidates, Real3 const* selfRestPosition) const {
-    if (!selfRestPosition) {
+  /// in its neighborhood (see IsInSelfNeighborhood). Does nothing if selfSample is null, for
+  /// samples of other actors.
+  void ExcludeSelfNeighborhood(DynamicArray<int>& candidates, RimlsSelfSample const* selfSample)
+      const {
+    if (!selfSample) {
       return;
     }
-    real const radiusSq = selfExclusionRadius * selfExclusionRadius;
-    auto const kept = std::ranges::remove_if(candidates, [&](int vertex) {
-      return NormSqr(referencePositions[vertex] - *selfRestPosition) < radiusSq;
-    });
+    auto const kept = std::ranges::remove_if(
+        candidates, [&](int vertex) { return IsInSelfNeighborhood(vertex, *selfSample); });
     candidates.resize(isize(candidates) - isize(kept));
   }
 
@@ -265,9 +299,9 @@ void UpdateRimlsColliderStageStart(
  * gradient of its energy. It requires materialPositions.
  *
  * With selfContact, the points are samples of the collider itself, which collide with it only with
- * self-contact (see CRimlsCollider::selfExclusionRadius), given selfRestPositions, their rest
- * positions in the collider's frame, 1-to-1 with the points: each evaluation of the surface for a
- * point leaves out the vertices near it at rest. Without them, a self pair yields no contacts.
+ * self-contact (see CRimlsCollider::selfExclusionRadius), given selfSamples, 1-to-1 with the
+ * points (see GetRimlsSelfSample): each evaluation of the surface for a point leaves out the
+ * vertices near it at rest. Without them, a self pair yields no contacts.
  *
  * With non-empty frozenContacts, 1-to-1 with the points, it detects the contacts of the points with
  * a nonzero entry only, whatever their distance. With non-null outCaptured, 1-to-1 with the points,
@@ -300,7 +334,7 @@ void QueryRimlsCollider(
     Span<int const> frozenContacts = {},
     Span<int> outCaptured = {},
     bool slipOnStageStartNormal = false,
-    Span<Real3 const> selfRestPositions = {});
+    Span<RimlsSelfSample const> selfSamples = {});
 
 /// @brief Maps the contact samples of a colliding actor to the frame of a collider, at a time step.
 struct RimlsSampleFrame {
@@ -319,14 +353,14 @@ template <TimeStep kTimeStep>
 GetRimlsSampleFrame(entt::registry const& reg, entt::entity colliding, entt::entity collider);
 
 /// @brief For a sample of an actor colliding with its own RIMLS surface with self-contact (see
-/// CRimlsCollider::selfExclusionRadius), sets outRestPosition to the rest position of the sample in
-/// the actor's frame and returns it, for CRimlsCollider::ExcludeSelfNeighborhood; null otherwise.
-[[nodiscard]] Real3 const* GetRimlsSelfRestPosition(
+/// CRimlsCollider::selfExclusionRadius), sets outSample to it (see RimlsSelfSample) and returns it,
+/// for CRimlsCollider::ExcludeSelfNeighborhood; null otherwise.
+[[nodiscard]] RimlsSelfSample const* GetRimlsSelfSample(
     entt::registry const& reg,
     entt::entity colliding,
     entt::entity collider,
     int sample,
-    Real3& outRestPosition);
+    RimlsSelfSample& outSample);
 
 /**
  * @brief Freezes the contacts of the given actors with RIMLS surfaces (see CRimlsCollider::frozen)

@@ -89,6 +89,38 @@ void SetupActiveCollisionNormals(
     int sample,
     ColumnVectorView<real const> nodeValues);
 
+// Calls fn(dofIndex, weight) for each node of the element of a contact sample of a soft actor or a
+// shell without contact skin, with the DoF index of its first coordinate and its interpolation
+// weight at the sample (see InterpolateCollisionSamples).
+template <typename FnT>
+void ForEachContactSampleNode(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    FnT const& fn) {
+  MOCHI_ASSERT_VERBOSE(
+      !reg.any_of<TagUseDeformableContactSkin>(e),
+      "Contact skins do not interpolate the samples from the nodes.");
+  auto const visit = [&](auto const& femDisc) {
+    femDisc.Visit([&](auto const& discretizationImpl) {
+      using DiscretizationImplT = std::decay_t<decltype(discretizationImpl)>;
+      static int constexpr kNumQuads = DiscretizationImplT::kNumQuads;
+      auto const& element = discretizationImpl.femElements[sample / kNumQuads];
+      int const q = sample % kNumQuads;
+      auto const nodes = element.Nodes();
+      auto const localNodes = element.LocalNodes();
+      for (int i = 0; i < isize(nodes); ++i) {
+        fn(kSpaceDim3 * nodes[i], element.basisEvaluated[q][localNodes[i]]);
+      }
+    });
+  };
+  if (auto const* femDisc = reg.try_get<CFemBoundaryDiscretization const>(e)) {
+    visit(*femDisc);
+  } else {
+    visit(reg.get<CFemSurfaceDiscretization const>(e));
+  }
+}
+
 // The position at rest, at zero displacement, of a contact sample of a soft actor or a shell without
 // contact skin, in its local frame.
 [[nodiscard]] Real3 ContactSampleRestPosition(entt::registry const& reg, entt::entity e, int sample);

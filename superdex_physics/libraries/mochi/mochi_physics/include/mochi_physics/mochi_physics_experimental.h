@@ -638,9 +638,10 @@ struct ImlsColliderParams {
 
   /**
    * @brief Whether the actor's own samples collide with the surface. A sample does not see the
-   * part of the surface around itself: the vertices whose rest positions are within
-   * selfContactExclusionRadius of the rest position of the sample. Parts of the surface that were
-   * apart at rest, such as the two halves of a folded sheet, collide. Shells need not enable
+   * part of the surface around itself: the vertices within selfContactExclusionRadius of it at
+   * rest, measured along the surface on shells (geodesic distance) and in a straight line on soft
+   * actors. Parts of the surface that are apart along it collide: on shells, even those close in
+   * space at rest, such as the two sides of a sheet folded at rest. Shells need not enable
    * PointCloudColliderParams::selfContact, which the IMLS surface replaces.
    */
   bool selfContact = false;
@@ -649,8 +650,11 @@ struct ImlsColliderParams {
    * @brief Distance at rest within which a sample does not collide with its own surface (see
    * selfContact); 0 for twice the support radius. Must exceed the support radius, so that the
    * surface around a sample is entirely excluded: smaller distances make samples collide with their
-   * own neighborhood. Features thinner than it at rest, such as the two faces of a thin soft plate,
-   * do not collide with each other.
+   * own neighborhood. On soft actors, features thinner than it at rest, such as the two faces of a
+   * thin plate, do not collide with each other. On shells, the distance is measured along the edges
+   * of the mesh from the vertices of the sample's triangle, which overestimates the geodesic
+   * distance by up to about 15% on regular triangulations: the default, twice the support radius,
+   * leaves the margin for it.
    */
   real selfContactExclusionRadius = 0_r;
 };

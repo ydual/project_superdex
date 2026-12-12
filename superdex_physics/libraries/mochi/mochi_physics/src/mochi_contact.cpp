@@ -62,6 +62,7 @@
 #include <optional>
 #include <ranges>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -828,12 +829,12 @@ static void QueryRimls(
       }
     }
   }
-  // With self-contact, the rest positions of the samples, which leave out their own neighborhood.
-  DynamicArray<Real3> selfRestPositions;
+  // With self-contact, the samples, which leave out their own neighborhood.
+  DynamicArray<RimlsSelfSample> selfSamples;
   if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
-    selfRestPositions.resize_noinit(numPoints);
+    selfSamples.resize(numPoints);
     for (int i = 0; i < numPoints; ++i) {
-      selfRestPositions[i] = deformable::ContactSampleRestPosition(reg, colliding, sampleOf(i));
+      std::ignore = GetRimlsSelfSample(reg, colliding, collider, sampleOf(i), selfSamples[i]);
     }
   }
   // With explicit normals, friction acts in the plane of the stage-start normal of the collider,
@@ -868,7 +869,7 @@ static void QueryRimls(
       rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
       captured,
       slipOnStageStartNormal,
-      MakeConstSpan(selfRestPositions));
+      MakeConstSpan(selfSamples));
   if constexpr (kTimeStep == TimeStep::Current) {
     if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
       CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
@@ -1152,12 +1153,12 @@ static void QueryRimlsPointsOnly(
     positionsBuffer.push_back(samplesStageStart[i]);
   }
   auto const& rimlsCollider = reg.get<CRimlsCollider const>(collider);
-  // With self-contact, the rest positions of the samples, which leave out their own neighborhood.
-  DynamicArray<Real3> selfRestPositions;
+  // With self-contact, the samples, which leave out their own neighborhood.
+  DynamicArray<RimlsSelfSample> selfSamples;
   if (colliding == collider && rimlsCollider.selfExclusionRadius > 0_r) {
-    selfRestPositions.resize_noinit(sampleIndices.size());
+    selfSamples.resize(sampleIndices.size());
     for (int i = 0; i < isize(sampleIndices); ++i) {
-      selfRestPositions[i] = deformable::ContactSampleRestPosition(reg, colliding, sampleIndices[i]);
+      std::ignore = GetRimlsSelfSample(reg, colliding, collider, sampleIndices[i], selfSamples[i]);
     }
   }
   SdfInfo sdfUnused;
@@ -1185,7 +1186,7 @@ static void QueryRimlsPointsOnly(
       /*frozenContacts=*/{},
       /*outCaptured=*/{},
       /*slipOnStageStartNormal=*/false,
-      MakeConstSpan(selfRestPositions));
+      MakeConstSpan(selfSamples));
   // Every contact has a position: the caller only reads outIndices for queries that miss some.
   outIndices.clear();
 }

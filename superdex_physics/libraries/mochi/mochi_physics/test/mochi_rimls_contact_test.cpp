@@ -925,6 +925,169 @@ TEST_F(MochiRimlsSelfContactScene, FoldedStripRestsOnItself) {
   }
 }
 
+// A strip of shell folded in two at rest, over a bend at x = 0 tighter than the self-contact
+// exclusion distance: its upper half, at rest above its lower half, which lies on the ground, sags
+// onto it. At rest, the halves are closer in space than the exclusion distance, but farther apart
+// along the strip: the exclusion, measured along the surface, lets them collide, and the upper half
+// rests on the lower one, but near the bend. Without self-contact, it falls through it.
+TEST_F(MochiRimlsSelfContactScene, StripFoldedAtRestRestsOnItself) {
+  using S = FoldedStrip;
+  real constexpr kBendRadius = 0.025_r; // The gap at rest is 2 kBendRadius.
+  real constexpr kBendLength = std::numbers::pi_v<real> * kBendRadius;
+  real constexpr kSupportRadius = 2.5_r * S::kEdge;
+  static_assert(2_r * kBendRadius < 2_r * kSupportRadius, "The fold must be tighter.");
+  auto&& [coordinates, connectivity] = UniformSquareTriangularMeshData(
+      Int2{S::kCellsX, 4}, Real2{S::kLength, 4 * S::kEdge}, /*axis*/ 1);
+  // Along x from -0.5, the half at x > 0 around the bend, then back above the other half.
+  DynamicArray<real> restX;
+  real const y0 = 1e-3_r;
+  for (Real3& x : coordinates) {
+    // Axis 1 puts the first dimension along z, centered.
+    real const s = x[2];
+    restX.push_back(s);
+    Real3 folded = {s, y0, x[0]};
+    if (s > 0_r && s < kBendLength) {
+      real const angle = s / kBendRadius;
+      folded = {kBendRadius * std::sin(angle), y0 + kBendRadius * (1_r - std::cos(angle)), x[0]};
+    } else if (s >= kBendLength) {
+      folded = {-(s - kBendLength), y0 + 2_r * kBendRadius, x[0]};
+    }
+    x = folded;
+  }
+  for (bool const selfContact : {true, false}) {
+    SCOPED_TRACE(selfContact ? "self-contact" : "no self-contact");
+    ShellActorParams params;
+    params.name = "Strip";
+    params.shape = _scene->GetContext()->CreateTriMeshShape(
+        Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+    params.material =
+        ShellMaterialParamsFrom3dIsotropic(1e5_r, 0.3_r, 500_r, 2e-3_r, ErrorAssert{});
+    params.pointCloudCollider.radius = S::kRadius;
+    params.pointCloudCollider.selfContact = false;
+    params.contact.penaltyCoefficient = 1e7_r;
+    params.contact.coulombFrictionCoefficient = 0.3_r;
+    Actor* strip = CreateShellActor(_scene, params, ErrorAssert{});
+    EnableImlsCollider(
+        strip,
+        ImlsColliderParams{.radius = kSupportRadius, .selfContact = selfContact},
+        ErrorAssert{});
+    Run(1_r);
+    DynamicArray<Real3> const nodes = test::GetWorldNodePositions(*strip, kSpaceDim3);
+    auto const meanHeight = [&](real lower, real upper) {
+      real sum = 0_r;
+      int count = 0;
+      for (int n = 0; n < isize(nodes); ++n) {
+        if (restX[n] >= lower && restX[n] <= upper) {
+          EXPECT_TRUE(IsFinite(nodes[n][1]));
+          sum += nodes[n][1];
+          ++count;
+        }
+      }
+      return sum / (real)count;
+    };
+    // The flat parts of the halves, away from the bend.
+    real const lowerHalf = meanHeight(-0.5_r, -0.3_r);
+    real const upperHalf = meanHeight(kBendLength + 0.3_r, 0.5_r);
+    EXPECT_NEAR(lowerHalf, 0_r, 0.1_r * S::kRadius);
+    if (selfContact) {
+      EXPECT_NEAR(upperHalf - lowerHalf, S::kRadius, 0.2_r * S::kRadius);
+    } else {
+      EXPECT_LT(Abs(upperHalf - lowerHalf), 0.3_r * S::kRadius);
+    }
+    _scene->DestroyActor(strip);
+  }
+}
+
+// A thin tube of shell along z, open along a seam, lying on the ground, whose top is pushed down.
+// Its diameter is less than the self-contact exclusion distance, but its half circumference more:
+// the top and bottom of the tube, close in space at rest, are far apart along the surface, and the
+// pushed top rests on the bottom, but near the folds at the sides. Without self-contact, it goes
+// through it to the ground.
+TEST_F(MochiRimlsSelfContactScene, FlattenedTubeRestsOnItself) {
+  int constexpr kCellsAround = 12;
+  real constexpr kTubeRadius = 0.03_r;
+  real const edge = 2_r * std::numbers::pi_v<real> * kTubeRadius / kCellsAround;
+  int constexpr kCellsAlong = 13;
+  real const supportRadius = 2.5_r * edge;
+  real const exclusion = 2_r * supportRadius; // The default
+  EXPECT_LT(2_r * kTubeRadius, exclusion);
+  EXPECT_GT(std::numbers::pi_v<real> * kTubeRadius, exclusion);
+  real const pointRadius = 0.25_r * edge;
+  // The grid: around the tube along its first dimension, the seam at the bottom, then along z.
+  auto&& [grid, connectivity] = UniformSquareTriangularMeshData(
+      Int2{kCellsAround - 1, kCellsAlong},
+      Real2{(kCellsAround - 1) * edge, kCellsAlong * edge},
+      /*axis*/ 1);
+  // Angle of each node from the bottom, which is half an edge from the seam on either side. Axis 1
+  // puts the first dimension, around, along z, and the second along x, both centered.
+  DynamicArray<Real3> coordinates;
+  DynamicArray<real> angles;
+  real const y0 = 1e-3_r;
+  for (Real3 const& x : grid) {
+    real const angle = (x[2] + 0.5_r * kCellsAround * edge) / kTubeRadius;
+    angles.push_back(angle);
+    coordinates.push_back(Real3{
+        -kTubeRadius * std::sin(angle), y0 + kTubeRadius * (1_r - std::cos(angle)), x[0]});
+  }
+  for (bool const selfContact : {true, false}) {
+    SCOPED_TRACE(selfContact ? "self-contact" : "no self-contact");
+    ShellActorParams params;
+    params.name = "Tube";
+    params.shape = _scene->GetContext()->CreateTriMeshShape(
+        Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+    params.material =
+        ShellMaterialParamsFrom3dIsotropic(1e5_r, 0.3_r, 500_r, 2e-3_r, ErrorAssert{});
+    params.pointCloudCollider.radius = pointRadius;
+    params.pointCloudCollider.selfContact = false;
+    params.contact.penaltyCoefficient = 1e7_r;
+    params.contact.coulombFrictionCoefficient = 0.3_r;
+    Actor* tube = CreateShellActor(_scene, params, ErrorAssert{});
+    EnableImlsCollider(
+        tube,
+        ImlsColliderParams{.radius = supportRadius, .selfContact = selfContact},
+        ErrorAssert{});
+    // The push on the top, within 45 degrees of it, at 3 times the weight of the tube.
+    std::vector<int> dofs;
+    for (int n = 0; n < isize(angles); ++n) {
+      if (Abs(angles[n] - std::numbers::pi_v<real>) < 0.25_r * std::numbers::pi_v<real>) {
+        dofs.push_back(kSpaceDim3 * n + 1);
+      }
+    }
+    real const weight = tube->GetMass(ErrorAssert{}) * 9.81_r;
+    std::vector<real> const forces(dofs.size(), -3_r * weight / static_cast<real>(dofs.size()));
+    tube->SetExternalForcesOnDofs(dofs, forces, ErrorAssert{});
+    Run(1_r);
+    // The mean heights of the middle of the top and of the bottom, away from the folds.
+    DynamicArray<Real3> const nodes = test::GetWorldNodePositions(*tube, kSpaceDim3);
+    auto const meanHeight = [&](real center) {
+      real sum = 0_r;
+      int count = 0;
+      for (int n = 0; n < isize(nodes); ++n) {
+        if (Abs(angles[n] - center) < 0.6_r * edge / kTubeRadius) {
+          EXPECT_TRUE(IsFinite(nodes[n][1]));
+          sum += nodes[n][1];
+          ++count;
+        }
+      }
+      return sum / (real)count;
+    };
+    real const top = meanHeight(std::numbers::pi_v<real>);
+    real const bottom = Min(meanHeight(0.5_r * edge / kTubeRadius),
+                            meanHeight(2_r * std::numbers::pi_v<real> - 0.5_r * edge / kTubeRadius));
+    // The push sinks the bottom into the ground by the penetration that the penalty allows.
+    EXPECT_NEAR(bottom, 0_r, pointRadius);
+    if (selfContact) {
+      // Touching, apart by the thickness and the penetration that the penalty allows, far less
+      // than the diameter.
+      EXPECT_GT(top - bottom, pointRadius);
+      EXPECT_LT(top - bottom, 3_r * pointRadius);
+    } else {
+      EXPECT_LT(Abs(top - bottom), 0.5_r * pointRadius);
+    }
+    _scene->DestroyActor(tube);
+  }
+}
+
 // A soft C shape, open toward +x, whose upper arm sags under gravity onto its lower arm, which lies
 // on the ground. The arms face each other across a gap wider than the exclusion distance. With
 // self-contact, the upper arm rests on the lower one; without, it sinks into it.
