@@ -325,6 +325,24 @@ bool AssembleRimlsStageStartGradient(
     ColumnVectorView<real> outRes);
 
 /**
+ * @brief Back-propagates the slip p - p0 of a frozen contact with a RIMLS surface, relative to its
+ * material point, p - p0 = x - x0 - Σ_k w_k (v_k - v0_k), with w the weights of the material point
+ * (see RimlsStageStartJacobian), which depend on the stage-start state. Given the adjoint slipBar of
+ * the slip, adds its gradient wrt the displacements of the collider, current and at the stage start,
+ * to outCurr and outPrev, and returns that wrt the stage-start position x0 of the sample through the
+ * weights. The caller adds the terms of the sample, slipBar for x and -slipBar for x0. The
+ * displacements are those of the collider, current and at the stage start.
+ */
+[[nodiscard]] Real3 AddRimlsSlipAdjoint(
+    CRimlsCollider const& collider,
+    RimlsStageStartJacobian const& jacobian,
+    Real3 const& slipBar,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    ColumnVectorView<real> outCurr,
+    ColumnVectorView<real> outPrev);
+
+/**
  * @brief Re-expresses the positions of the contacts of an actor with RIMLS surfaces relative to the
  * material points that the contacts will have in the next step, those of the surface at their
  * current positions, so that the friction anchors that UpdateFrictionAnchors computes from them

@@ -69,7 +69,8 @@ class ShellGradient : public test::DeformableGradientTest {
   }
 
   // A push on a few DoFs for the first steps: one force value per DoF at theta = 1, in world frame.
-  std::pair<Actor*, Rollout> SetUpPushOnImlsSheet();
+  // With elastoPlastic, the sheets use elasto-plastic friction, with each other and with the plane.
+  std::pair<Actor*, Rollout> SetUpPushOnImlsSheet(bool elastoPlastic = false);
 
   static Rollout PushRollout(Actor* sheet, std::vector<int> dofs, std::vector<real> forces) {
     int constexpr kPushSteps = 10;
@@ -218,7 +219,7 @@ TEST_F(ShellGradient, PushOnGround) {
 // sheet's points collide with the large sheet's smooth surface and the reverse. Returns the small
 // sheet, at rest, and a rollout that pushes it along x: it sticks for small theta and slides for
 // larger ones, while friction with the plane holds the large sheet.
-std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet() {
+std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet(bool elastoPlastic) {
   test::CreateGroundPlane(_mochiContext, _scene);
   real constexpr kEdge = kSize / kCells;
   Actor* bottom = CreateSheet(4e-3_r, 6, 6 * kEdge);
@@ -227,6 +228,14 @@ std::pair<Actor*, Rollout> ShellGradient::SetUpPushOnImlsSheet() {
   ImlsColliderParams const imls{.radius = 2.5_r * kEdge};
   EnableImlsCollider(bottom, imls, test::ExpectOK{});
   EnableImlsCollider(top, imls, test::ExpectOK{});
+  if (elastoPlastic) {
+    for (Actor* sheet : {bottom, top}) {
+      ContactParams contact = sheet->GetContactParams(test::ExpectOK{});
+      contact.preferElastoPlasticFriction = true;
+      contact.preslidingDisplacement = 5e-3_r;
+      sheet->SetContactParams(contact, test::ExpectOK{});
+    }
+  }
   MakeDifferentiable();
   for (int i = 0; i < 30; ++i) {
     _scene->Step(kDt);
@@ -304,9 +313,32 @@ TEST_F(ShellGradient, PushOnImlsSheetIsSmooth) {
   }
 }
 
-TEST_F(ShellGradient, RejectsElastoPlasticFriction) {
+// As PushOnImlsSheet, with elasto-plastic friction: the anchors of the small sheet are on the IMLS
+// surface of the large one, and those of the large sheet on the plane. The small sheet sticks at the
+// small push, within the presliding displacement, and springs back when it ends, and slides at the
+// large one.
+TEST_F(ShellGradient, ElastoPlasticPushOnImlsSheet) {
+  auto [top, rollout] = SetUpPushOnImlsSheet(/*elastoPlastic*/ true);
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  // The finite differences agree with the gradient to 2e-5 at steps of 1e-3 when sticking and 1e-4
+  // when sliding. Smaller steps scatter by about 1e-3, from the solver tolerance, and the sliding
+  // case is not linear over larger ones.
+  _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+  ExpectMatch(Run(top, rollout, {0.3_r}, 1e-3_r), 2e-4_r);
+  _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+  ExpectMatch(Run(top, rollout, {1.5_r}, 1e-4_r), 2e-4_r);
+}
+
+// The elasto-plastic friction of shell and soft actors is supported on IMLS surfaces and static
+// colliders only: anchors on a dynamic rigid body would move with its pose.
+TEST_F(ShellGradient, RejectsElastoPlasticFrictionOnDynamicRigidBody) {
   test::CreateGroundPlane(_mochiContext, _scene);
-  Actor* sheet = CreateSheet(4e-3_r);
+  RigidActorParams cubeParams;
+  cubeParams.shape = test::CreateUnitCubeTetMeshShape(_mochiContext);
+  // A unit cube with a corner at the origin, under the sheet.
+  _scene->CreateRigidActor(cubeParams, test::ExpectOK{});
+  Actor* sheet = CreateSheet(1.004_r, kCells, kSize, Real2{0.4_r, 0.4_r});
   ContactParams contact = sheet->GetContactParams(test::ExpectOK{});
   contact.preferElastoPlasticFriction = true;
   sheet->SetContactParams(contact, test::ExpectOK{});

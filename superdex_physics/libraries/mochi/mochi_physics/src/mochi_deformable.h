@@ -81,6 +81,23 @@ void SetupActiveCollisionNormals(
     CContactSamples<TimeStep::Current> const& contactPositions,
     CActiveCollisions<kIsSync, TimeStep::Current>& activeCollisions);
 
+// The value at a contact sample of a soft actor or a shell without contact skin of a field given
+// per node, three values each, such as displacements: the samples interpolate their element nodes.
+[[nodiscard]] Real3 InterpolateAtContactSample(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    ColumnVectorView<real const> nodeValues);
+
+// Adds to outNodeValues the transpose of InterpolateAtContactSample applied to value: the gradient
+// wrt the node values of the dot product of value with the interpolated field.
+void AddAtContactSample(
+    entt::registry const& reg,
+    entt::entity e,
+    int sample,
+    Real3 const& value,
+    ColumnVectorView<real> outNodeValues);
+
 // Adds to outRes the gradient of the contact energy wrt the stage-start displacements of the
 // colliding actor e, a soft actor or a shell without contact skin, through the stage-start
 // normals of its contact samples (see SetupActiveCollisionNormals): for each contact s in

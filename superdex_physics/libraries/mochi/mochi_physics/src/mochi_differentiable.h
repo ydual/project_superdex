@@ -313,6 +313,24 @@ void PropagateFrictionAnchorAdjoints(entt::registry& reg);
   Differentiable shell and soft actors
 */
 
+// Back-propagates the friction anchor advance of the step of the shell and soft actors among actors
+// (see AccumulateFrictionAnchorAdjoints), whose contacts with elasto-plastic friction are on RIMLS
+// surfaces or on static colliders: adds the gradient wrt the current state to CDiffContainerState
+// and that wrt the stage-start state to CDiffContactGrad<GradTarget::Previous>, of the actor and of
+// its RIMLS colliders. The contacts with RIMLS surfaces must be frozen at the solution, with their
+// stage-start derivatives (see FreezeRimlsContacts): the slip of a contact is relative to its
+// material point, which moves with the stage-start state of the surface.
+void AccumulateDeformableAnchorAdvanceAdjoints(entt::registry& reg, Span<entt::entity const> actors);
+
+// Adds the dependence of the solve on the anchor offsets that the step of the shell and soft actors
+// among actors read (see PropagateFrictionAnchorAdjoints), with the actor data and the contacts at
+// the solution, and those with RIMLS surfaces frozen.
+void AccumulateDeformableSolveAnchorAdjoints(entt::registry& reg, Span<entt::entity const> actors);
+
+// Whether the elasto-plastic friction of a shell or soft actor is supported by back-propagation:
+// its anchors are on RIMLS surfaces or on static colliders, and it has no contact skin.
+bool SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::entity e);
+
 // Checks that a shell actor supports back-propagation.
 void ValidateShellDifferentiabilitySupport(entt::registry const& reg, entt::entity e, Error& error);
 
@@ -327,13 +345,12 @@ void InitDifferentiableDeformableActor(entt::registry& reg, entt::entity e);
 // local frame by the displacement of a pivot node, which back-propagation does not account for.
 bool UsesRecentering(entt::registry const& reg, entt::entity e);
 
-// Whether the step of a shell or soft actor read or produced elasto-plastic friction anchors, which
-// back-propagation does not support for them yet.
+// Whether the step of a shell or soft actor read or produced elasto-plastic friction anchors (see
+// SupportsDeformableFrictionAnchors).
 bool DeformableUsesFrictionAnchors(entt::registry const& reg, entt::entity e);
 
 // Whether an actor has elasto-plastic friction anchors on IMLS colliders, which back-propagation
-// does not support: their contact positions are rebased at the end of each step (see
-// RebaseRimlsFrictionAnchors).
+// supports for shell and soft actors only (see AccumulateDeformableAnchorAdvanceAdjoints).
 bool UsesRimlsFrictionAnchors(entt::registry const& reg, entt::entity e);
 
 // [Differentiability] System to project the derived-state gradient of a shell or soft actor

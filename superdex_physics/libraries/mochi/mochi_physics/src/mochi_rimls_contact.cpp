@@ -589,6 +589,45 @@ bool AssembleRimlsStageStartGradient(
   return true;
 }
 
+Real3 AddRimlsSlipAdjoint(
+    CRimlsCollider const& collider,
+    RimlsStageStartJacobian const& jacobian,
+    Real3 const& slipBar,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    ColumnVectorView<real> outCurr,
+    ColumnVectorView<real> outPrev) {
+  int const numVertices = isize(jacobian.vertices);
+  int const numColumns = jacobian.NumColumns();
+  Real3 sampleGrad = {};
+  for (int k = 0; k < numVertices; ++k) {
+    int const vertex = jacobian.vertices[k];
+    int const offset = kSpaceDim3 * collider.VertexNode(vertex);
+    real const weight = jacobian.weights[k];
+    // The derivative of the slip wrt w_k, and the vertices at the end and the stage start.
+    real const slipWeight = -Dot(
+        slipBar,
+        collider.VertexPosition(displacements, vertex) -
+            collider.VertexPosition(displacementsStageStart, vertex));
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      outCurr[offset + c] -= weight * slipBar[c];
+      outPrev[offset + c] += weight * slipBar[c];
+    }
+    Span<real const> const dWeight =
+        MakeConstSpan(jacobian.dWeights).subspan(static_cast<size_t>(k * numColumns), numColumns);
+    for (int c = 0; c < kSpaceDim3; ++c) {
+      sampleGrad[c] += slipWeight * dWeight[c];
+    }
+    for (int j = 0; j < numVertices; ++j) {
+      int const offsetJ = kSpaceDim3 * collider.VertexNode(jacobian.vertices[j]);
+      for (int c = 0; c < kSpaceDim3; ++c) {
+        outPrev[offsetJ + c] += slipWeight * dWeight[kSpaceDim3 * (1 + j) + c];
+      }
+    }
+  }
+  return sampleGrad;
+}
+
 void FreezeRimlsContacts(
     entt::registry& reg,
     Span<entt::entity const> actors,

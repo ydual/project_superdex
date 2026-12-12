@@ -19,7 +19,9 @@
 #include "mochi_articulated_body.h"
 #include "mochi_contact.h"
 #include "mochi_contact_anchors.h"
+#include "mochi_deformable.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 
 #include <mochi_core/memory/filo_allocator.h>
 
@@ -315,6 +317,8 @@ template <bool kIsSync>
 void AccumulateAnchorAdvanceAdjoints(
     AnchorAdvanceAdjointReg<kIsSync> reg,
     entt::entity e,
+    // See AccumulateDeformableAnchorAdvanceAdjoints.
+    ecs::Excluded<TagShellActor, TagSoftActor>,
     ecs::CtxGlobal<CSimulationParams const> simParams,
     CActiveCollisions<kIsSync, TimeStep::Current> const& activeCollisions,
     CFrictionAnchors<AnchorSet::Active> const& active,
@@ -435,6 +439,7 @@ void AccumulateAllSyncAnchorAdvanceAdjoints(entt::registry& reg, Span<entt::enti
     AccumulateAnchorAdvanceAdjoints</*kIsSync*/ true>(
         reg,
         e,
+        {},
         simParams,
         *activeCollisions,
         reg.get<CFrictionAnchors<AnchorSet::Active> const>(e),
@@ -459,6 +464,8 @@ void AccumulateSolveAnchorAdjoints(
     ContactAssemblyReg reg,
     [[maybe_unused]] ecs::PartialRegistry<CDiffForceGrad const> forceGradReg,
     entt::entity e,
+    // See AccumulateDeformableSolveAnchorAdjoints.
+    ecs::Excluded<TagShellActor, TagSoftActor>,
     ecs::CtxGlobal<CSimulationParams const> simParams,
     CActiveCollisions<kIsSync, TimeStep::Current> const& activeCollisions,
     CFrictionAnchors<AnchorSet::Active> const& activeAnchors,
@@ -542,6 +549,272 @@ void AccumulateSolveAnchorAdjoints(
 }
 
 } // namespace
+
+namespace {
+
+// The contacts of a shell or soft actor that use elasto-plastic friction are on RIMLS surfaces or
+// on static colliders, which do not move. Neither actor recenters, so their local frames are fixed:
+// the rotation from the frame of the colliding actor to that of the collider, which maps the sample
+// displacements to the contact positions, is the same at all times.
+VMatrix3x3r DeformableColliderFromColliding(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider) {
+  TransformRT const worldFromColliding = reg.get<CRootTransform const>(colliding).worldFromLocal;
+  TransformRT const worldFromCollider = reg.get<CRootTransform const>(collider).worldFromLocal;
+  return ToVMatrix3x3((Invert(worldFromCollider) * worldFromColliding).GetRotation());
+}
+
+// The RIMLS surface of a collider and the frozen contacts of a colliding actor with it, or nulls
+// for a static collider.
+std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>
+FindFrozenRimlsContacts(entt::registry const& reg, entt::entity colliding, entt::entity collider) {
+  auto const* rimls = reg.try_get<CRimlsCollider const>(collider);
+  if (!rimls) {
+    MOCHI_ASSERT_VERBOSE(
+        reg.all_of<TagStaticActor>(collider),
+        "The anchors of shell and soft actors must be on RIMLS surfaces or static colliders.");
+    return {nullptr, nullptr};
+  }
+  auto const* frozen = rimls->FindFrozenContacts(colliding);
+  MOCHI_ASSERT_VERBOSE(rimls->frozen && frozen, "The contacts with RIMLS surfaces must be frozen.");
+  return {rimls, frozen};
+}
+
+template <class FnT>
+void ForEachDeformableCollision(entt::registry& reg, entt::entity e, FnT const& fn) {
+  if (auto* collisions = reg.try_get<CActiveCollisions</*kIsSync*/ false, TimeStep::Current>>(e)) {
+    for (auto const& collision : *collisions) {
+      fn(collision);
+    }
+  }
+  if (auto* collisions = reg.try_get<CActiveCollisions</*kIsSync*/ true, TimeStep::Current>>(e)) {
+    for (auto const& collision : *collisions) {
+      fn(collision);
+    }
+  }
+}
+
+} // namespace
+
+bool mochi::SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::entity e) {
+  auto const supported = [&](auto const* anchors) {
+    return !anchors || std::ranges::all_of(anchors->anchors, [&](FrictionAnchor const& anchor) {
+             entt::entity const collider{anchor.collider};
+             return !reg.valid(collider) || reg.all_of<CRimlsCollider>(collider) ||
+                 reg.all_of<TagStaticActor>(collider);
+           });
+  };
+  return !reg.any_of<TagUseDeformableContactSkin, TagRodActor>(e) &&
+      supported(reg.try_get<CFrictionAnchors<AnchorSet::Active> const>(e)) &&
+      supported(reg.try_get<CFrictionAnchors<AnchorSet::Pending> const>(e));
+}
+
+// With w = z_n + p - p0 the displacement of a contact from its anchor (see
+// AccumulateAnchorAdvanceAdjoints), p - p0 = R (x - x0) on a static collider, with R the rotation of
+// DeformableColliderFromColliding and x the sample in the frame of the colliding actor, and
+// p - p0 = R (x - x0) - Σ_k w_k (v_k - v0_k) on a RIMLS surface (see AddRimlsSlipAdjoint).
+void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
+    entt::registry& reg,
+    Span<entt::entity const> actors) {
+  MOCHI_PROFILE_SCOPE();
+  auto const& simParams = reg.ctx<CSimulationParams const>();
+  DynamicArray<Real3> wBar;
+  for (entt::entity const e : actors) {
+    if (!reg.any_of<TagShellActor, TagSoftActor>(e)) {
+      continue;
+    }
+    auto* activeGrad = reg.try_get<CDiffFrictionAnchorGrad<AnchorSet::Active>>(e);
+    if (!activeGrad) {
+      continue;
+    }
+    auto const& pendingGrad = reg.get<CDiffFrictionAnchorGrad<AnchorSet::Pending> const>(e);
+    // Empty Pending gradients: no later step was back-propagated.
+    if (pendingGrad.grads.empty()) {
+      continue;
+    }
+    ContactEvalConfig const advanceConfig = MakeContactEvalConfigForColliding(
+        simParams, reg, e, /*psdDRes*/ false, /*useFittedHessian*/ false);
+    auto const& activeAnchors = reg.get<CFrictionAnchors<AnchorSet::Active> const>(e).anchors;
+    auto const& activeIndex = reg.get<CFrictionAnchorIndex<AnchorSet::Active> const>(e);
+    auto const& pendingAnchors = reg.get<CFrictionAnchors<AnchorSet::Pending> const>(e).anchors;
+    auto const& pendingIndex = reg.get<CFrictionAnchorIndex<AnchorSet::Pending> const>(e);
+    auto gradCurr = AsView(reg.get<CDiffContainerState>(e));
+    auto gradPrev = AsView(reg.get<CDiffContactGrad<GradTarget::Previous>>(e));
+    int pendingHint = 0;
+    int activeHint = 0;
+    ForEachDeformableCollision(reg, e, [&](ActiveCollision const& collision) {
+      auto const& result = collision.collisionResult;
+      int const numContacts = isize(result.sampleIndices);
+      if (numContacts == 0 || result.anchorOffset.empty()) {
+        return;
+      }
+      entt::entity const collider = collision.colliderEntity;
+      auto const colliderId = entt::to_integral(collider);
+      wBar.resize_noinit(numContacts);
+      bool hasAdjoint = false;
+      for (int i = 0; i < numContacts; ++i) {
+        int const anchor = FindFrictionAnchorFromHint(
+            pendingIndex,
+            MakeConstSpan(pendingAnchors),
+            result.sampleIndices[i],
+            colliderId,
+            pendingHint);
+        wBar[i] = anchor == kSentinelIndex ? Real3{} : pendingGrad.grads[anchor];
+        hasAdjoint |= wBar[i] != Real3{};
+      }
+      if (!hasAdjoint) {
+        return;
+      }
+      ContactParams const params = GetContactPairParams(reg, e, collider);
+      AdvanceAnchorOffsetsVjp(
+          result,
+          params,
+          MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
+          MakeSpan(wBar));
+
+      auto const [rimls, frozen] = FindFrozenRimlsContacts(reg, e, collider);
+      VMatrix3x3r const colliderFromColliding = DeformableColliderFromColliding(reg, e, collider);
+      // The data of the RIMLS surface: its displacements and gradients.
+      auto const* displacements =
+          rimls ? &reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider) : nullptr;
+      auto const* displacementsStageStart = rimls
+          ? &reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(collider)
+          : nullptr;
+      auto* colliderGradCurr = rimls ? &reg.get<CDiffContainerState>(collider) : nullptr;
+      auto* colliderGradPrev =
+          rimls ? &reg.get<CDiffContactGrad<GradTarget::Previous>>(collider) : nullptr;
+      for (int i = 0; i < numContacts; ++i) {
+        if (wBar[i] == Real3{}) {
+          continue;
+        }
+        int const sample = result.sampleIndices[i];
+        // dw/dz_n = I.
+        int const anchor = FindFrictionAnchorFromHint(
+            activeIndex, MakeConstSpan(activeAnchors), sample, colliderId, activeHint);
+        if (anchor != kSentinelIndex) {
+          activeGrad->grads[anchor] += wBar[i];
+        }
+        // dw/dx = R, dw/dx0 = -R, and the stage-start terms of the material point.
+        Real3 gradSampleStageStart = -wBar[i];
+        if (rimls) {
+          RimlsStageStartJacobian const* jacobian = frozen->FindStageStartJacobian(sample);
+          MOCHI_ASSERT_VERBOSE(jacobian, "A frozen contact has stage-start derivatives.");
+          gradSampleStageStart += AddRimlsSlipAdjoint(
+              *rimls,
+              *jacobian,
+              wBar[i],
+              displacements->value,
+              displacementsStageStart->value,
+              AsView(*colliderGradCurr),
+              AsView(*colliderGradPrev));
+        }
+        deformable::AddAtContactSample(
+            reg,
+            e,
+            sample,
+            ToReal3(DotVecMat3x3(ToSimd(wBar[i]), colliderFromColliding)),
+            gradCurr);
+        deformable::AddAtContactSample(
+            reg,
+            e,
+            sample,
+            ToReal3(DotVecMat3x3(ToSimd(gradSampleStageStart), colliderFromColliding)),
+            gradPrev);
+      }
+    });
+  }
+}
+
+// zBar_n += (dr/dz_n)^T lambda = -w (df/dz)^T J lambda, as in AccumulateSolveAnchorAdjoints, with
+// J lambda the displacement of the contact from the solve adjoint: R dx - Σ_k w_k dv_k on a RIMLS
+// surface. The residual maps the forces to the surface with the Jacobian of
+// rimls::RimlsMesh::EvaluateContact rather than the weights, which differ along the friction
+// normal only, which df/dz ignores (see ComputeBatchFrictionForce).
+void mochi::AccumulateDeformableSolveAnchorAdjoints(
+    entt::registry& reg,
+    Span<entt::entity const> actors) {
+  MOCHI_PROFILE_SCOPE();
+  auto const& simParams = reg.ctx<CSimulationParams const>();
+  for (entt::entity const e : actors) {
+    if (!reg.any_of<TagShellActor, TagSoftActor>(e)) {
+      continue;
+    }
+    auto* activeGrad = reg.try_get<CDiffFrictionAnchorGrad<AnchorSet::Active>>(e);
+    if (!activeGrad) {
+      continue;
+    }
+    auto const& anchors = reg.get<CFrictionAnchors<AnchorSet::Active> const>(e).anchors;
+    if (anchors.empty()) {
+      continue;
+    }
+    auto const& index = reg.get<CFrictionAnchorIndex<AnchorSet::Active> const>(e);
+    auto const& samples = reg.get<CContactSamples<TimeStep::Current> const>(e);
+    auto const& intState = reg.get<CTimeIntegratorState const>(e);
+    ColumnVectorView<real const> const forceGrad = AsConstView(reg.get<CDiffForceGrad const>(e));
+    // The VJP needs the derivative of the actual force: no PSD projection or fitted Hessian.
+    ContactEvalConfig const config = MakeContactEvalConfigForColliding(
+        simParams, reg, e, /*psdDRes*/ false, /*useFittedHessian*/ false);
+    CollisionResponseResult response;
+    int hint = 0;
+    ForEachDeformableCollision(reg, e, [&](ActiveCollision const& collision) {
+      auto const& result = collision.collisionResult;
+      entt::entity const collider = collision.colliderEntity;
+      int const numContacts = isize(result.sampleIndices);
+      if (numContacts == 0 || result.anchorOffset.empty()) {
+        return;
+      }
+      ContactParams const params = GetContactPairParams(reg, e, collider);
+      ContactEvalConfig const colliderConfig =
+          MakeContactEvalConfigForCollider(config, reg, collider, params);
+      // df/dz_n, the derivative of the per-unit-area force with respect to the anchor offset.
+      response.ResizeNoInit(numContacts, false, false, false, true);
+      ComputeCollisionResponse<GradTarget::Current>(
+          result,
+          params,
+          colliderConfig,
+          intState.dtStage,
+          false,
+          false,
+          false,
+          /*assemDForceAnchor*/ true,
+          response);
+      auto const [rimls, frozen] = FindFrozenRimlsContacts(reg, e, collider);
+      VMatrix3x3r const colliderFromColliding = DeformableColliderFromColliding(reg, e, collider);
+      CDiffForceGrad const* colliderForceGrad =
+          rimls ? &reg.get<CDiffForceGrad const>(collider) : nullptr;
+      auto const colliderId = entt::to_integral(collider);
+      for (int i = 0; i < numContacts; ++i) {
+        int const sample = result.sampleIndices[i];
+        int const anchor =
+            FindFrictionAnchorFromHint(index, MakeConstSpan(anchors), sample, colliderId, hint);
+        if (anchor == kSentinelIndex) {
+          continue;
+        }
+        // J (-lambda), with -lambda = CDiffForceGrad.
+        Vec4r dp = DotMatVec3x3(
+            colliderFromColliding,
+            ToSimd(deformable::InterpolateAtContactSample(reg, e, sample, forceGrad)));
+        if (rimls) {
+          RimlsStageStartJacobian const* jacobian = frozen->FindStageStartJacobian(sample);
+          MOCHI_ASSERT_VERBOSE(jacobian, "A frozen contact has stage-start derivatives.");
+          for (int k = 0; k < isize(jacobian->vertices); ++k) {
+            int const offset = kSpaceDim3 * rimls->VertexNode(jacobian->vertices[k]);
+            dp -= jacobian->weights[k] *
+                Vec4r{
+                    (*colliderForceGrad)[offset],
+                    (*colliderForceGrad)[offset + 1],
+                    (*colliderForceGrad)[offset + 2],
+                    0_r};
+          }
+        }
+        activeGrad->grads[anchor] +=
+            ToReal3(DotVecMat3x3(dp, SimdSymToFull(response.dforceAnchor[i]))) *
+            samples.weights[sample];
+      }
+    });
+  }
+}
 
 void mochi::ReverseFrictionAnchorDropAdjoints(
     CDiffFrictionAnchorGrad<AnchorSet::Active>& activeGrad,

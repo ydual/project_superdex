@@ -262,6 +262,39 @@ TEST_F(SoftGradient, TiltedBlockOnImlsSlab) {
   }
 }
 
+// As SlideOnImlsSlab, with elasto-plastic friction between the block and the slab, and between the
+// slab and the plane: the anchors of the block are on the IMLS surface of the slab, which moves
+// them with its material points, and those of the slab on the static plane. The block sticks at the
+// slow launch, within the presliding displacement, and slides at the fast one. Finite differences
+// agree with the gradient to a few 1e-5; without the anchor adjoints, they disagreed by 3x and 50%.
+TEST_F(SoftGradient, ElastoPlasticFrictionOnImlsSlab) {
+  test::CreateGroundPlane(_mochiContext, _scene);
+  Actor* slab =
+      CreateBlock(Int3{6, 4, 6}, Real3{0.3_r, 0.1_r, 0.3_r}, Real3{-0.15_r, 1e-3_r, -0.15_r}, true);
+  Actor* block =
+      CreateBlock(Int3{4, 4, 4}, Real3{0.1_r, 0.1_r, 0.1_r}, Real3{-0.08_r, 0.103_r, -0.04_r});
+  for (Actor* actor : {slab, block}) {
+    ContactParams contact = actor->GetContactParams(test::ExpectOK{});
+    contact.preferElastoPlasticFriction = true;
+    contact.preslidingDisplacement = 2e-3_r;
+    actor->SetContactParams(contact, test::ExpectOK{});
+  }
+  MakeDifferentiable();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  Settle(30);
+  auto const rollout = InitialVelocityRollout(block, SlideField(block));
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  for (real const fdStep : {1e-4_r, 1e-5_r}) {
+    for (real const theta : {0.02_r, 0.5_r}) {
+      _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+      ExpectMatch(Run(block, rollout, {theta}, fdStep), 2e-4_r);
+    }
+  }
+}
+
 // A block thrown with a velocity at the scene's creation, before its first step, and stepped with a
 // time step other than the scene's default. Its nodes move by the velocity times the sum of the
 // time steps, so the gradient of a node position wrt a uniform velocity is that sum. Back-propagation

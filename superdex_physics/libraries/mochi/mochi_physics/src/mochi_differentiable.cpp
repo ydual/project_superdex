@@ -665,6 +665,10 @@ static void BackPropagationSolveIslandAsync(
   ColumnVector<real> vec1(maxVecSize, &allocator);
   ColumnVector<real> vec2(maxVecSize, &allocator);
 
+  // The anchor advance of shell and soft actors adds to the right-hand side. It reads the frozen
+  // contacts with RIMLS surfaces.
+  AccumulateDeformableAnchorAdvanceAdjoints(reg, descendants.actors);
+
   // 1. Collect rhs from CDiffContainerState
   auto rhs = vec0.TopRows(dofsSize); // use vec0 as rhs
   ecs::InvokeForEach<ecs::policy::AllowMutableExternalParams>(
@@ -742,6 +746,8 @@ static void BackPropagationSolveIslandAsync(
   if (readsContactAnchors) {
     ecs::InvokeForEach<ecs::policy::AllowReadWriteSameComponent>(
         &SetLinkForceContainer, reg, descendants.articulatedLinkActors);
+    // While the contacts with RIMLS surfaces are frozen.
+    AccumulateDeformableSolveAnchorAdjoints(reg, descendants.actors);
   }
 }
 
@@ -933,10 +939,13 @@ void mochi::InitDifferentiableDeformableActor(entt::registry& reg, entt::entity 
   int const numDofs = reg.get<CActorDofInfo const>(e).dofsSize;
   ecs::InvokeOnEntity<ecs::policy::AllowFullRegistryAccess>(
       &EmplaceDifferentiabilityComponents, reg, e, numDofs);
-  // Contact-force adjoints only: back-propagation through the friction anchors of shell and soft
-  // actors is not supported (see DeformableUsesFrictionAnchors).
+  // Contact-force adjoints, which the friction anchors add to (see
+  // AccumulateDeformableAnchorAdvanceAdjoints).
   reg.emplace<CDiffContactGrad<GradTarget::Current>>(e, numDofs);
   reg.emplace<CDiffContactGrad<GradTarget::Previous>>(e, numDofs);
+  if (reg.all_of<CFrictionAnchors<AnchorSet::Active>>(e)) {
+    EmplaceDifferentiableFrictionAnchorComponents(reg, e);
+  }
 }
 
 bool mochi::UsesRecentering(entt::registry const& reg, entt::entity e) {

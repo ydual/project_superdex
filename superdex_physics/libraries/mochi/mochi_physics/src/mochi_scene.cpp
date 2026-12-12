@@ -1582,18 +1582,21 @@ void SceneImpl::BackPropagate(Error& error) {
       !allActorsValid, error, "All actors must be rigid, articulated, shell or soft actors");
   MOCHI_ERROR_RETURN(error);
   for (entt::entity const e : actors) {
+    bool const isDeformable = _registry.any_of<TagShellActor, TagSoftActor>(e);
     MOCHI_ERROR_IF(
-        (_registry.any_of<TagShellActor, TagSoftActor>(e) &&
-         DeformableUsesFrictionAnchors(_registry, e)),
+        isDeformable && DeformableUsesFrictionAnchors(_registry, e) &&
+            !SupportsDeformableFrictionAnchors(_registry, e),
         error,
-        "Back-propagation through the elasto-plastic friction of shell and soft actors is not "
-        "supported yet. Set ContactParams::preferElastoPlasticFriction = false on the actor.");
+        "Back-propagation through the elasto-plastic friction of shell and soft actors is only "
+        "supported on IMLS colliders and static colliders, without contact skin. Set "
+        "ContactParams::preferElastoPlasticFriction = false on the actor.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
-        UsesRimlsFrictionAnchors(_registry, e),
+        !isDeformable && UsesRimlsFrictionAnchors(_registry, e),
         error,
-        "Back-propagation through elasto-plastic friction with IMLS colliders is not supported. "
-        "Set ContactParams::preferElastoPlasticFriction = false on the actor.");
+        "Back-propagation through the elasto-plastic friction of rigid and articulated actors with "
+        "IMLS colliders is not supported. Set ContactParams::preferElastoPlasticFriction = false "
+        "on the actor.");
     MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
         (_registry.any_of<TagShellActor, TagSoftActor>(e) && UsesRecentering(_registry, e)),
