@@ -1589,7 +1589,7 @@ void SceneImpl::BackPropagate(Error& error) {
             !SupportsDeformableFrictionAnchors(_registry, e),
         error,
         "Back-propagation through the elasto-plastic friction of shell and soft actors is only "
-        "supported on IMLS colliders and static colliders, without contact skin. Set "
+        "supported on IMLS colliders, static colliders and rigid bodies, without contact skin. Set "
         "ContactParams::preferElastoPlasticFriction = false on the actor.");
     MOCHI_ERROR_RETURN(error);
     auto const* rimls = _registry.try_get<CRimlsCollider const>(e);

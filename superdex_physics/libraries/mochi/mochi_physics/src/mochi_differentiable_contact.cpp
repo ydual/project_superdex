@@ -26,6 +26,7 @@
 #include <mochi_core/memory/filo_allocator.h>
 
 #include <algorithm>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -552,18 +553,65 @@ void AccumulateSolveAnchorAdjoints(
 
 namespace {
 
-// The contacts of a shell or soft actor that use elasto-plastic friction are on RIMLS surfaces or
-// on static colliders, which do not move. Neither actor recenters, so their local frames are fixed:
-// the rotation from the frame of the colliding actor to that of the collider, which maps the sample
-// displacements to the contact positions, is the same at all times.
+// Whether the collider of a contact of a shell or soft actor is a dynamic rigid body, whose pose
+// moves the contact positions, which are in its frame.
+bool IsDynamicRigidCollider(entt::registry const& reg, entt::entity collider) {
+  return reg.all_of<TagRigidActor>(collider) &&
+      !reg.any_of<TagStaticActor, TagArticulatedLinkActor, CRimlsCollider>(collider);
+}
+
+// The contacts of a shell or soft actor that use elasto-plastic friction are on RIMLS surfaces, on
+// static colliders or on dynamic rigid bodies. Shell and soft actors don't recenter, so their local
+// frames are fixed, as are those of RIMLS surfaces and static colliders. The rotation from the frame
+// of the colliding actor to that of the collider maps the sample displacements to the contact
+// positions: at the given time, that of the rigid state of a dynamic rigid collider.
+template <TimeStep kTimeStep>
 VMatrix3x3r DeformableColliderFromColliding(
     entt::registry const& reg,
     entt::entity colliding,
     entt::entity collider) {
   TransformRT const worldFromColliding = reg.get<CRootTransform const>(colliding).worldFromLocal;
-  TransformRT const worldFromCollider = reg.get<CRootTransform const>(collider).worldFromLocal;
+  TransformRT const worldFromCollider = IsDynamicRigidCollider(reg, collider)
+      ? reg.get<CRigidState<kTimeStep> const>(collider).value
+      : reg.get<CRootTransform const>(collider).worldFromLocal;
   return ToVMatrix3x3((Invert(worldFromCollider) * worldFromColliding).GetRotation());
 }
+
+// The dependence of the contact positions p, in the frame of a dynamic rigid collider at the given
+// time, on its rigid DoFs, its COM c and rotation: p = R^T (x - c) + pivot for the world position x
+// of a sample, with pivot the COM in its frame. Shifting and rotating it by dc and dθ moves p by
+// -R^T (dc + dθ x R (p - pivot)).
+template <TimeStep kTimeStep>
+struct DeformableRigidColliderFrame {
+  DeformableRigidColliderFrame(entt::registry const& reg, entt::entity collider) {
+    std::tie(rot, rotT) = ToVMatrix3x3_WithTranspose(
+        reg.get<CRigidState<kTimeStep> const>(collider).value.GetRotation());
+    pivot = reg.get<CRigidBodyInertia const>(collider).GetCenterOfMassLocal();
+  }
+
+  // Adds to the gradient wrt the rigid DoFs of the collider that of g · p.
+  void AddAdjoint(Vec4r const& p, Vec4r const& g, ColumnVectorView<real> inOutGrad) const {
+    Vec4r const force = DotVecMat3x3(g, rotT);
+    Vec4r const torque = DotVecMat3x3(Cross3(p - pivot, g), rotT);
+    real* const dofs = inOutGrad.data();
+    for (int d = 0; d < kSpaceDim3; ++d) {
+      dofs[d] -= force[d];
+      dofs[RigidSize::kDTrans + d] -= torque[d];
+    }
+  }
+
+  // The displacement of p from a displacement of the rigid DoFs, given as translation then rotation.
+  [[nodiscard]] Vec4r Displacement(Vec4r const& p, real const* dofs) const {
+    Vec4r const translation = DotVecMat3x3(Load<RigidSize::kDTrans, Vec4r>(dofs), rot);
+    Vec4r const rotation =
+        DotVecMat3x3(Load<RigidSize::kDRot, Vec4r>(dofs + RigidSize::kDTrans), rot);
+    return -(translation + Cross3(rotation, p - pivot));
+  }
+
+  VMatrix3x3r rot; // World from collider
+  VMatrix3x3r rotT;
+  Vec4r pivot{};
+};
 
 // The RIMLS surface of a collider and the frozen contacts of a colliding actor with it, or nulls
 // for a static collider.
@@ -602,7 +650,7 @@ bool mochi::SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::e
     return !anchors || std::ranges::all_of(anchors->anchors, [&](FrictionAnchor const& anchor) {
              entt::entity const collider{anchor.collider};
              return !reg.valid(collider) || reg.all_of<CRimlsCollider>(collider) ||
-                 reg.all_of<TagStaticActor>(collider);
+                 reg.all_of<TagStaticActor>(collider) || IsDynamicRigidCollider(reg, collider);
            });
   };
   return !reg.any_of<TagUseDeformableContactSkin, TagRodActor>(e) &&
@@ -612,8 +660,10 @@ bool mochi::SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::e
 
 // With w = z_n + p - p0 the displacement of a contact from its anchor (see
 // AccumulateAnchorAdvanceAdjoints), p - p0 = R (x - x0) on a static collider, with R the rotation of
-// DeformableColliderFromColliding and x the sample in the frame of the colliding actor, and
-// p - p0 = R (x - x0) - Σ_k w_k (v_k - v0_k) on a RIMLS surface (see AddRimlsSlipAdjoint).
+// DeformableColliderFromColliding and x the sample in the frame of the colliding actor,
+// p - p0 = R (x - x0) - Σ_k w_k (v_k - v0_k) on a RIMLS surface (see AddRimlsSlipAdjoint), and on a
+// dynamic rigid body p = R (x - c) + pivot at the end of the step and p0 likewise at its stage start
+// (see DeformableRigidColliderFrame), with R that of its pose at each time.
 void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
     entt::registry& reg,
     Span<entt::entity const> actors) {
@@ -673,8 +723,26 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
           MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
           MakeSpan(wBar));
 
-      auto const [rimls, frozen] = FindFrozenRimlsContacts(reg, e, collider);
-      VMatrix3x3r const colliderFromColliding = DeformableColliderFromColliding(reg, e, collider);
+      bool const rigidCollider = IsDynamicRigidCollider(reg, collider);
+      auto const [rimls, frozen] = rigidCollider
+          ? std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>{}
+          : FindFrozenRimlsContacts(reg, e, collider);
+      VMatrix3x3r const colliderFromColliding =
+          DeformableColliderFromColliding<TimeStep::Current>(reg, e, collider);
+      VMatrix3x3r const colliderFromCollidingStageStart =
+          DeformableColliderFromColliding<TimeStep::StageStart>(reg, e, collider);
+      // The poses of a dynamic rigid collider, and its gradients.
+      std::optional<DeformableRigidColliderFrame<TimeStep::Current>> rigidFrame;
+      std::optional<DeformableRigidColliderFrame<TimeStep::StageStart>> rigidFrameStageStart;
+      // Pointers: views don't rebind.
+      CDiffContainerState* rigidGradCurr = nullptr;
+      CDiffContactGrad<GradTarget::Previous>* rigidGradPrev = nullptr;
+      if (rigidCollider) {
+        rigidFrame.emplace(reg, collider);
+        rigidFrameStageStart.emplace(reg, collider);
+        rigidGradCurr = &reg.get<CDiffContainerState>(collider);
+        rigidGradPrev = &reg.get<CDiffContactGrad<GradTarget::Previous>>(collider);
+      }
       // The data of the RIMLS surface: its displacements and gradients.
       auto const* displacements =
           rimls ? &reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider) : nullptr;
@@ -709,6 +777,12 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
               AsView(*colliderGradCurr),
               AsView(*colliderGradPrev));
         }
+        if (rigidCollider) {
+          Vec4r const g = ToSimd(wBar[i]);
+          rigidFrame->AddAdjoint(ToSimd(result.posColliding[i]), g, AsView(*rigidGradCurr));
+          rigidFrameStageStart->AddAdjoint(
+              ToSimd(result.posCollidingStageStart[i]), -g, AsView(*rigidGradPrev));
+        }
         deformable::AddAtContactSample(
             reg,
             e,
@@ -719,7 +793,7 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
             reg,
             e,
             sample,
-            ToReal3(DotVecMat3x3(ToSimd(gradSampleStageStart), colliderFromColliding)),
+            ToReal3(DotVecMat3x3(ToSimd(gradSampleStageStart), colliderFromCollidingStageStart)),
             gradPrev);
       }
     });
@@ -728,7 +802,8 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
 
 // zBar_n += (dr/dz_n)^T lambda = -w (df/dz)^T J lambda, as in AccumulateSolveAnchorAdjoints, with
 // J lambda the displacement of the contact from the solve adjoint: R dx - Σ_k w_k dv_k on a RIMLS
-// surface. The residual maps the forces to the surface with the Jacobian of
+// surface, and R dx minus the displacement from the rigid DoFs on a dynamic rigid body (see
+// DeformableRigidColliderFrame). The residual maps the forces to the surface with the Jacobian of
 // rimls::RimlsMesh::EvaluateContact rather than the weights, which differ along the friction
 // normal only, which df/dz ignores (see ComputeBatchFrictionForce).
 void mochi::AccumulateDeformableSolveAnchorAdjoints(
@@ -779,10 +854,19 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
           false,
           /*assemDForceAnchor*/ true,
           response);
-      auto const [rimls, frozen] = FindFrozenRimlsContacts(reg, e, collider);
-      VMatrix3x3r const colliderFromColliding = DeformableColliderFromColliding(reg, e, collider);
-      CDiffForceGrad const* colliderForceGrad =
-          rimls ? &reg.get<CDiffForceGrad const>(collider) : nullptr;
+      bool const rigidCollider = IsDynamicRigidCollider(reg, collider);
+      auto const [rimls, frozen] = rigidCollider
+          ? std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>{}
+          : FindFrozenRimlsContacts(reg, e, collider);
+      VMatrix3x3r const colliderFromColliding =
+          DeformableColliderFromColliding<TimeStep::Current>(reg, e, collider);
+      CDiffForceGrad const* colliderForceGrad = (rimls || rigidCollider)
+          ? &reg.get<CDiffForceGrad const>(collider)
+          : nullptr;
+      std::optional<DeformableRigidColliderFrame<TimeStep::Current>> rigidFrame;
+      if (rigidCollider) {
+        rigidFrame.emplace(reg, collider);
+      }
       auto const colliderId = entt::to_integral(collider);
       for (int i = 0; i < numContacts; ++i) {
         int const sample = result.sampleIndices[i];
@@ -807,6 +891,9 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
                     (*colliderForceGrad)[offset + 2],
                     0_r};
           }
+        }
+        if (rigidCollider) {
+          dp += rigidFrame->Displacement(ToSimd(result.posColliding[i]), colliderForceGrad->data());
         }
         activeGrad->grads[anchor] +=
             ToReal3(DotVecMat3x3(dp, SimdSymToFull(response.dforceAnchor[i]))) *

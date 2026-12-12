@@ -330,35 +330,6 @@ TEST_F(ShellGradient, ElastoPlasticPushOnImlsSheet) {
   ExpectMatch(Run(top, rollout, {1.5_r}, 1e-4_r), 2e-4_r);
 }
 
-// The elasto-plastic friction of shell and soft actors is supported on IMLS surfaces and static
-// colliders only: anchors on a dynamic rigid body would move with its pose.
-TEST_F(ShellGradient, RejectsElastoPlasticFrictionOnDynamicRigidBody) {
-  test::CreateGroundPlane(_mochiContext, _scene);
-  RigidActorParams cubeParams;
-  cubeParams.shape = test::CreateUnitCubeTetMeshShape(_mochiContext);
-  // A unit cube with a corner at the origin, under the sheet.
-  _scene->CreateRigidActor(cubeParams, test::ExpectOK{});
-  Actor* sheet = CreateSheet(1.004_r, kCells, kSize, Real2{0.4_r, 0.4_r});
-  ContactParams contact = sheet->GetContactParams(test::ExpectOK{});
-  contact.preferElastoPlasticFriction = true;
-  sheet->SetContactParams(contact, test::ExpectOK{});
-  MakeDifferentiable();
-  StateHandle const pre = _scene->CaptureState(test::ExpectOK{});
-  for (int i = 0; i < 5; ++i) {
-    _scene->Step(kDt);
-  }
-  StateHandle const pre5 = _scene->CaptureState(test::ExpectOK{});
-  _scene->Step(kDt);
-  StateHandle const post = _scene->CaptureState(test::ExpectOK{});
-  PrepareBackPropagate(_scene, post, pre5, test::ExpectOK{});
-  Error error;
-  BackPropagate(_scene, error);
-  EXPECT_FALSE(error.IsOK());
-  _scene->ReleaseState(pre);
-  _scene->ReleaseState(pre5);
-  _scene->ReleaseState(post);
-}
-
 // Back-propagation through IMLS self-contact is not supported.
 TEST_F(ShellGradient, RejectsImlsSelfContact) {
   real constexpr kEdge = kSize / kCells;

@@ -295,6 +295,86 @@ TEST_F(SoftGradient, ElastoPlasticFrictionOnImlsSlab) {
   }
 }
 
+// A block on a rigid plate that slides on a frictionless plane, with elasto-plastic friction between
+// the block and the plate: the anchors of the block are in the frame of the plate, whose pose moves
+// them. The block, or the plate, is launched along x: slowly, the block sticks to the plate within
+// the presliding displacement; the fast block slides on it, and the block slides on the faster
+// plate until it catches up with it. When the block sticks, finite differences agree with the
+// gradient to 1e-5 to 1.5e-4; without the anchor adjoints of the plate, by half. When it slides,
+// they agree to only 1e-4 for the plate and 1e-3 for the block, which grows with the number of
+// steps (3e-3 after 8), while they agree to 5e-6 on a static plate and to 2e-5 with
+// velocity-regularized friction on the moving plate: a term of sliding on a moving rigid body is
+// still missing.
+TEST_F(SoftGradient, ElastoPlasticFrictionOnMovingRigidPlate) {
+  Actor* ground = test::CreateGroundPlane(_mochiContext, _scene);
+  ContactParams groundContact = ground->GetContactParams(test::ExpectOK{});
+  groundContact.coulombFrictionCoefficient = 0_r;
+  ground->SetContactParams(groundContact, test::ExpectOK{});
+
+  auto&& [plateCoordinates, plateConnectivity] =
+      UniformCubeTetMeshData(Int3{1, 1, 1}, Real3{0.4_r, 0.02_r, 0.4_r});
+  RigidActorParams plateParams;
+  plateParams.name = "Plate";
+  plateParams.shape = _mochiContext->CreateTetMeshShape(
+      Flatten(MakeSpan(plateCoordinates)), Flatten(MakeSpan(plateConnectivity)), test::ExpectOK{});
+  plateParams.colliderType = ColliderType::Box;
+  plateParams.density = 1000_r;
+  plateParams.worldFromLocal.SetTranslation(Real3{-0.2_r, 1e-3_r, -0.2_r});
+  plateParams.contact.coulombFrictionCoefficient = 0.5_r;
+  plateParams.contact.preferElastoPlasticFriction = true;
+  plateParams.contact.preslidingDisplacement = 2e-3_r;
+  Actor* plate = _scene->CreateRigidActor(plateParams, test::ExpectOK{});
+
+  Actor* block =
+      CreateBlock(Int3{3, 3, 3}, Real3{0.09_r, 0.09_r, 0.09_r}, Real3{-0.06_r, 0.0225_r, -0.03_r});
+  ContactParams contact = block->GetContactParams(test::ExpectOK{});
+  contact.preferElastoPlasticFriction = true;
+  contact.preslidingDisplacement = 2e-3_r;
+  block->SetContactParams(contact, test::ExpectOK{});
+  MakeDifferentiable();
+  auto params = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  params.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, params, test::ExpectOK{});
+  Settle(30);
+
+  // The plate launched along x at theta.
+  Rollout plateRollout;
+  plateRollout.apply = [=](real theta, int step) {
+    if (step == 0) {
+      plate->SetVelocity(Real3{theta, 0_r, 0_r}, Real3{}, test::ExpectOK{});
+    }
+  };
+  plateRollout.backward = [=](int step) {
+    if (step != 0) {
+      return 0_r;
+    }
+    std::vector<real> linear(3);
+    std::vector<real> angular(3);
+    SetVelocityBackward(plate, linear, angular, test::ExpectOK{});
+    return linear[0];
+  };
+
+  auto const blockRollout = InitialVelocityRollout(block, SlideField(block));
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  MOCHI_DEFER(_scene->ReleaseState(start));
+  struct Case {
+    Rollout const* rollout;
+    real theta;
+    real relTol;
+  };
+  Case const cases[] = {
+      {&blockRollout, 0.02_r, 2e-4_r},
+      {&blockRollout, 0.5_r, 2e-3_r},
+      {&plateRollout, 0.02_r, 1e-4_r},
+      {&plateRollout, 0.1_r, 2e-4_r}};
+  for (real const fdStep : {1e-4_r, 1e-5_r}) {
+    for (Case const& c : cases) {
+      _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+      ExpectMatch(Run(block, *c.rollout, {c.theta}, fdStep), c.relTol);
+    }
+  }
+}
+
 // A block thrown with a velocity at the scene's creation, before its first step, and stepped with a
 // time step other than the scene's default. Its nodes move by the velocity times the sum of the
 // time steps, so the gradient of a node position wrt a uniform velocity is that sum. Back-propagation

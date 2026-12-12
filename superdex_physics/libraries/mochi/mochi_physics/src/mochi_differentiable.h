@@ -328,7 +328,7 @@ void AccumulateDeformableAnchorAdvanceAdjoints(entt::registry& reg, Span<entt::e
 void AccumulateDeformableSolveAnchorAdjoints(entt::registry& reg, Span<entt::entity const> actors);
 
 // Whether the elasto-plastic friction of a shell or soft actor is supported by back-propagation:
-// its anchors are on RIMLS surfaces or on static colliders, and it has no contact skin.
+// its anchors are on RIMLS surfaces, static colliders or rigid bodies, and it has no contact skin.
 bool SupportsDeformableFrictionAnchors(entt::registry const& reg, entt::entity e);
 
 // Checks that a shell actor supports back-propagation.
