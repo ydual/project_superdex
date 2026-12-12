@@ -49,6 +49,44 @@ struct PointTerms {
   double w = 0.0;   // φ e
 };
 
+// Scratch of the evaluations, reused by the evaluations of a thread, which don't yield, so that they
+// don't allocate. Each function has its own, as they call each other.
+struct EvaluateRimlsScratch {
+  DynamicArray<PointTerms> terms;
+  DynamicArray<double> barS;
+  DynamicArray<double> barPhi;
+  DynamicArray<D3> barN;
+};
+
+struct EvaluateImplScratch {
+  DynamicArray<int> supportIndices;
+  DynamicArray<Real3> centers;
+  DynamicArray<Real3> normals;
+  DynamicArray<Real3> gradCenters;
+  DynamicArray<Real3> gradNormals;
+  DynamicArray<real> weights;
+  DynamicArray<int> indices;
+  DynamicArray<Real3> grads;
+  DynamicArray<int> order;
+};
+
+struct MaterialPointScratch {
+  DynamicArray<int> support;
+  DynamicArray<real> weights;
+  DynamicArray<int> order;
+};
+
+struct EvaluateContactScratch {
+  DynamicArray<int> gradIndices;
+  DynamicArray<Real3> vertexGrads;
+};
+
+template <class ScratchT>
+ScratchT& GetScratch() {
+  thread_local ScratchT scratch;
+  return scratch;
+}
+
 } // namespace
 
 bool EvaluateRimls(
@@ -85,7 +123,9 @@ bool EvaluateRimls(
   double const invSn2 = 1.0 / (double(params.sigmaN) * double(params.sigmaN));
   D3 const x = ToD(xIn);
 
-  DynamicArray<PointTerms> terms(numPoints);
+  DynamicArray<PointTerms>& terms = GetScratch<EvaluateRimlsScratch>().terms;
+  terms.clear();
+  terms.resize(numPoints);
 
   // Forward pass 1: IMLS distance f0 and its gradient v = ∇f0.
   double W = 0.0; // Σ φ
@@ -150,9 +190,16 @@ bool EvaluateRimls(
   double barF0 = 0.0;
   D3 barV = {};
   // Adjoints per point accumulated below.
-  DynamicArray<double> barS(numPoints, 0.0);
-  DynamicArray<double> barPhi(numPoints, 0.0);
-  DynamicArray<D3> barN(numPoints, D3{});
+  EvaluateRimlsScratch& scratch = GetScratch<EvaluateRimlsScratch>();
+  DynamicArray<double>& barS = scratch.barS;
+  DynamicArray<double>& barPhi = scratch.barPhi;
+  DynamicArray<D3>& barN = scratch.barN;
+  barS.clear();
+  barS.resize(numPoints, 0.0);
+  barPhi.clear();
+  barPhi.resize(numPoints, 0.0);
+  barN.clear();
+  barN.resize(numPoints, D3{});
   for (size_t k = 0; k < numPoints; ++k) {
     PointTerms const& t = terms[k];
     if (t.phi == 0.0) {
@@ -305,12 +352,14 @@ bool RimlsMesh::MaterialPoint(
   outWeights.clear();
   real distance = 0_r;
   Real3 grad;
-  DynamicArray<int> support;
-  DynamicArray<real> weights;
+  MaterialPointScratch& scratch = GetScratch<MaterialPointScratch>();
+  DynamicArray<int>& support = scratch.support;
+  DynamicArray<real>& weights = scratch.weights;
   if (!EvaluateImpl(x, candidates, params, distance, grad, nullptr, nullptr, &support, &weights)) {
     return false;
   }
-  DynamicArray<int> order(support.size());
+  DynamicArray<int>& order = scratch.order;
+  order.resize_noinit(support.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int a, int b) { return support[a] < support[b]; });
   for (int const o : order) {
@@ -339,8 +388,9 @@ bool RimlsMesh::EvaluateContact(
   MOCHI_ASSERT_VERBOSE(std::is_sorted(pointVertices.begin(), pointVertices.end()));
   outVertexIndices.clear();
   outVertexJacs.clear();
-  DynamicArray<int> gradIndices;
-  DynamicArray<Real3> vertexGrads;
+  EvaluateContactScratch& scratch = GetScratch<EvaluateContactScratch>();
+  DynamicArray<int>& gradIndices = scratch.gradIndices;
+  DynamicArray<Real3>& vertexGrads = scratch.vertexGrads;
   bool const found = EvaluateImpl(
       x, candidates, params, outDistance, outGradX, &gradIndices, &vertexGrads, nullptr, nullptr);
   D3 const g = ToD(outGradX);
@@ -410,12 +460,16 @@ bool RimlsMesh::EvaluateImpl(
     outVertexGrads->clear();
   }
 
-  // Keep the candidates within the support, with a valid normal. The scratch is local, so that
-  // concurrent evaluations don't share state.
+  // Keep the candidates within the support, with a valid normal. The scratch is per thread, so
+  // that concurrent evaluations don't share state.
   real const h2 = params.radius * params.radius;
-  DynamicArray<int> supportIndices;
-  DynamicArray<Real3> centers;
-  DynamicArray<Real3> normals;
+  EvaluateImplScratch& scratch = GetScratch<EvaluateImplScratch>();
+  DynamicArray<int>& supportIndices = scratch.supportIndices;
+  DynamicArray<Real3>& centers = scratch.centers;
+  DynamicArray<Real3>& normals = scratch.normals;
+  supportIndices.clear();
+  centers.clear();
+  normals.clear();
   for (int const k : candidates) {
     MOCHI_ASSERT_VERBOSE(k >= 0 && k < NumVertices());
     if (_normalLengths[k] > 0_r && NormSqr(x - _positions[k]) < h2) {
@@ -427,9 +481,12 @@ bool RimlsMesh::EvaluateImpl(
 
   bool const wantVertexGrads = (outVertexIndices != nullptr);
   size_t const numPoints = supportIndices.size();
-  DynamicArray<Real3> gradCenters(wantVertexGrads ? numPoints : 0);
-  DynamicArray<Real3> gradNormals(wantVertexGrads ? numPoints : 0);
-  DynamicArray<real> weights(outSupportWeights ? numPoints : 0);
+  DynamicArray<Real3>& gradCenters = scratch.gradCenters;
+  DynamicArray<Real3>& gradNormals = scratch.gradNormals;
+  DynamicArray<real>& weights = scratch.weights;
+  gradCenters.resize_noinit(wantVertexGrads ? numPoints : 0);
+  gradNormals.resize_noinit(wantVertexGrads ? numPoints : 0);
+  weights.resize_noinit(outSupportWeights ? numPoints : 0);
   if (!EvaluateRimls(
           x,
           MakeConstSpan(centers),
@@ -443,16 +500,18 @@ bool RimlsMesh::EvaluateImpl(
     return false;
   }
   if (outSupportWeights) {
-    *outSupport = supportIndices;
-    *outSupportWeights = weights;
+    outSupport->assign(supportIndices.begin(), supportIndices.end());
+    outSupportWeights->assign(weights.begin(), weights.end());
   }
   if (!wantVertexGrads) {
     return true;
   }
 
   // Chain the gradients to the vertex positions, then merge duplicate vertices.
-  DynamicArray<int> indices;
-  DynamicArray<Real3> grads;
+  DynamicArray<int>& indices = scratch.indices;
+  DynamicArray<Real3>& grads = scratch.grads;
+  indices.clear();
+  grads.clear();
   Span<Real3 const> const pos = MakeConstSpan(_positions);
   for (size_t p = 0; p < numPoints; ++p) {
     int const k = supportIndices[p];
@@ -482,7 +541,8 @@ bool RimlsMesh::EvaluateImpl(
   }
 
   // Merge duplicates, sorted by vertex index.
-  DynamicArray<int> order(indices.size());
+  DynamicArray<int>& order = scratch.order;
+  order.resize_noinit(indices.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int a, int b) { return indices[a] < indices[b]; });
   for (int const o : order) {
