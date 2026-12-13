@@ -371,6 +371,107 @@ bool RimlsMesh::MaterialPoint(
   return !outVertices.empty();
 }
 
+double ComputeEdgeLift(RimlsParams const& params, double support, double& outDLift) {
+  outDLift = 0.0;
+  if (!(params.edgeFadeEnd > 0_r)) {
+    return 0.0;
+  }
+  MOCHI_ASSERT_VERBOSE(params.edgeFadeBegin >= 0_r && params.edgeFadeEnd > params.edgeFadeBegin);
+  auto weightAt = [](double fraction) {
+    double const a = std::max(0.0, 1.0 - fraction * fraction);
+    return a * a * a * a;
+  };
+  double const begin = weightAt(double(params.edgeFadeBegin));
+  double const end = weightAt(double(params.edgeFadeEnd));
+  if (!(support < begin)) {
+    return 0.0;
+  }
+  // Φ = L τ³, with L = h / 20 and τ = (S1 - S) / (S1 - S0): dΦ/dS = -3 L τ² / (S1 - S0).
+  double const length = double(params.radius) / 20.0;
+  double const tau = (begin - support) / (begin - end);
+  outDLift = -3.0 * length * tau * tau / (begin - end);
+  return length * tau * tau * tau;
+}
+
+bool RimlsMesh::EvaluateWithEdgeFade(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    bool twoSided,
+    real& outDistance,
+    Real3& outGradX,
+    DynamicArray<int>* outVertexIndices,
+    DynamicArray<Real3>* outVertexGrads,
+    real* outLift) const {
+  if (outLift) {
+    *outLift = 0_r;
+  }
+  if (!EvaluateImpl(
+          x,
+          candidates,
+          params,
+          outDistance,
+          outGradX,
+          outVertexIndices,
+          outVertexGrads,
+          nullptr,
+          nullptr)) {
+    return false;
+  }
+  if (!(params.edgeFadeEnd > 0_r)) {
+    return true;
+  }
+  // The support weight S = Σ φ_k over the vertices of the evaluation, φ_k = (1 - |x - c_k|²/h²)⁴,
+  // and its gradient ∂S/∂x = Σ -8 a³ (x - c_k) / h², which is minus that wrt c_k.
+  double const h2 = double(params.radius) * double(params.radius);
+  D3 const xd = ToD(x);
+  double support = 0.0;
+  D3 dSupport{};
+  for (int const k : candidates) {
+    if (!(_normalLengths[k] > 0_r)) {
+      continue;
+    }
+    D3 const r = xd - ToD(_positions[k]);
+    double const a = 1.0 - NormSqr(r) / h2;
+    if (a > 0.0) {
+      support += a * a * a * a;
+      dSupport += (-8.0 * a * a * a / h2) * r;
+    }
+  }
+  double dLift = 0.0;
+  double const lift = ComputeEdgeLift(params, support, dLift);
+  if (!(lift > 0.0)) {
+    return true;
+  }
+  double const sign = (twoSided && outDistance < 0_r) ? -1.0 : 1.0;
+  outDistance = real(double(outDistance) + sign * lift);
+  outGradX = ToR(ToD(outGradX) + (sign * dLift) * dSupport);
+  if (outLift) {
+    *outLift = real(lift);
+  }
+  if (!outVertexIndices) {
+    return true;
+  }
+  // The distance depends on the position of every vertex in the support: each has its entry.
+  for (int const k : candidates) {
+    if (!(_normalLengths[k] > 0_r)) {
+      continue;
+    }
+    D3 const r = xd - ToD(_positions[k]);
+    double const a = 1.0 - NormSqr(r) / h2;
+    if (!(a > 0.0)) {
+      continue;
+    }
+    auto const it = std::lower_bound(outVertexIndices->begin(), outVertexIndices->end(), k);
+    MOCHI_ASSERT_VERBOSE(it != outVertexIndices->end() && *it == k);
+    if (it != outVertexIndices->end() && *it == k) {
+      Real3& grad = (*outVertexGrads)[static_cast<size_t>(it - outVertexIndices->begin())];
+      grad = ToR(ToD(grad) + (sign * dLift * 8.0 * a * a * a / h2) * r);
+    }
+  }
+  return true;
+}
+
 bool RimlsMesh::EvaluateContact(
     Real3 const& x,
     Span<int const> candidates,
@@ -381,7 +482,8 @@ bool RimlsMesh::EvaluateContact(
     Real3& outGradX,
     DynamicArray<int>& outVertexIndices,
     DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
-    Real3 const* slipNormal) const {
+    Real3 const* slipNormal,
+    bool twoSided) const {
   MOCHI_ASSERT(
       pointVertices.size() == pointWeights.size() && !pointVertices.empty(),
       "The material point needs vertices and their weights.");
@@ -391,8 +493,8 @@ bool RimlsMesh::EvaluateContact(
   EvaluateContactScratch& scratch = GetScratch<EvaluateContactScratch>();
   DynamicArray<int>& gradIndices = scratch.gradIndices;
   DynamicArray<Real3>& vertexGrads = scratch.vertexGrads;
-  bool const found = EvaluateImpl(
-      x, candidates, params, outDistance, outGradX, &gradIndices, &vertexGrads, nullptr, nullptr);
+  bool const found = EvaluateWithEdgeFade(
+      x, candidates, params, twoSided, outDistance, outGradX, &gradIndices, &vertexGrads);
   D3 const g = ToD(outGradX);
   double const gNorm = Norm(g);
   if (!found || !(gNorm > 0.0)) {

@@ -333,13 +333,13 @@ TEST_F(ShellGradient, ElastoPlasticPushOnImlsSheet) {
   auto [top, rollout] = SetUpPushOnImlsSheet(/*elastoPlastic*/ true);
   StateHandle const start = _scene->CaptureState(test::ExpectOK{});
   MOCHI_DEFER(_scene->ReleaseState(start));
-  // The finite differences agree with the gradient to 2e-5 at steps of 1e-3 when sticking and 1e-4
-  // when sliding. Smaller steps scatter by about 1e-3, from the solver tolerance, and the sliding
-  // case is not linear over larger ones.
+  // The finite differences agree with the gradient to 2e-5 at steps of 1e-3 when sticking, and to
+  // 1e-4 at steps from 3e-4 to 1e-3 when sliding. Smaller steps scatter by about 1e-3, from the
+  // solver tolerance.
   _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
   ExpectMatch(Run(top, rollout, {0.3_r}, 1e-3_r), 2e-4_r);
   _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
-  ExpectMatch(Run(top, rollout, {1.5_r}, 1e-4_r), 2e-4_r);
+  ExpectMatch(Run(top, rollout, {1.5_r}, 3e-4_r), 2e-4_r);
 }
 
 // A sheet on a rigid plate that slides on a frictionless plane, with friction between the sheet and
@@ -582,6 +582,28 @@ TEST_F(ShellGradient, ElastoPlasticFoldedStripHitsItself) {
 
 TEST_F(ShellGradient, ElastoPlasticFoldedStripSlidesOnItself) {
   CheckFoldedStrip(/*elastoPlastic*/ true, /*slide*/ 0.1_r);
+}
+
+// The upper half of a folded strip (see SetUpFoldedStrip) thrown onto its lower half twice, the
+// second time while they are pressed together, with iterative linear solves. The strip rolls up, and
+// the samples near its start see the surface past the end of the upper half, where the support of
+// the vertices fades: without the fade (see ImlsColliderParams::edgeFadeBegin), a contact there
+// sticks with a stage-start normal force a million times that of the others, and the linear solves
+// do not converge.
+TEST_F(ShellGradient, FoldedStripThrownTwiceConvergesWithIterativeSolves) {
+  auto const [strip, rollout] = SetUpFoldedStrip(/*elastoPlastic*/ false, /*slide*/ 0_r);
+  auto solverParams = _scene->GetSolverParams();
+  solverParams.linearSolver.solverType = SolverParams{}.linearSolver.solverType;
+  solverParams.linearSolver.preconditionerType = SolverParams{}.linearSolver.preconditionerType;
+  _scene->SetSolverParams(solverParams, test::ExpectOK{});
+  for (int step = 0; step < 60; ++step) {
+    rollout.apply(1_r, step % 30);
+    _scene->Step(kDt);
+    // Newton stops below its iteration cap; a linear solve that does not converge logs a warning,
+    // which fails the test.
+    EXPECT_LT(_scene->GetSolverStats().maxNonLinearIters, solverParams.nonLinearSolver.maxIter)
+        << "step " << step;
+  }
 }
 
 // Recentering moves the local frame by the displacement of a pivot node, which back-propagation

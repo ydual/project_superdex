@@ -56,7 +56,36 @@ struct RimlsParams {
   /// disagrees with the IMLS gradient. The paper uses 0.5 (sharper) to 1.5
   /// (smoother).
   real sigmaN = 1_r;
+  /// Fade of the surface past its edges (see @ref ComputeEdgeLift): the support weight at which
+  /// the fade begins and ends, as that of a single vertex at these fractions of the radius. 0 for
+  /// edgeFadeEnd turns the fade off.
+  real edgeFadeBegin = 0_r;
+  real edgeFadeEnd = 0_r;
 };
+
+/**
+ * @brief Lift of the distance where the surface has little support, past its edges.
+ *
+ * Within the radius of the last vertices of an open surface, such as a sheet past its free edges,
+ * the distance extends the surface as a smooth continuation, where no material is. There, the
+ * support weight S = Σ_k φ_k of the vertices, with φ_k the compact weights (see @ref RimlsParams),
+ * is small: that of vertices far from x. The lift
+ *
+ *   Φ = L τ³,   τ = (S1 - S) / (S1 - S0),   L = h / 20,
+ *
+ * for S < S1 and 0 otherwise, with S1 and S0 the weights (1 - a²)⁴ and (1 - b²)⁴ of a single
+ * vertex at the edgeFadeBegin and edgeFadeEnd fractions a and b of the radius h, raises the
+ * contact distance by Φ, so that the penalty and the friction of a contact fade out smoothly (C²)
+ * as the support weakens, by up to about h / 20. The lift depends on x and the vertices only, like
+ * the distance.
+ *
+ * @param[in] params Surface parameters: the fade is off if edgeFadeEnd is 0.
+ * @param[in] support Support weight S.
+ * @param[out] outDLift dΦ/dS, 0 without lift.
+ *
+ * @return The lift Φ.
+ */
+double ComputeEdgeLift(RimlsParams const& params, double support, double& outDLift);
 
 /**
  * @brief Evaluates the RIMLS signed distance at x and its gradients.
@@ -179,6 +208,26 @@ class RimlsMesh {
       DynamicArray<real>& outWeights) const;
 
   /**
+   * @brief Like @ref Evaluate, with the lift of the distance of @ref ComputeEdgeLift: the distance
+   * is d + σ Φ, with σ the sign of d on a two-sided surface and 1 otherwise, so that the contact
+   * distance |d| or d grows by Φ. outGradX and outVertexGrads are its derivatives. Equivalent to
+   * @ref Evaluate where Φ is 0.
+   *
+   * @param[in] twoSided Whether the contact distance is |d| rather than d.
+   * @param[out] outLift Optional: Φ.
+   */
+  bool EvaluateWithEdgeFade(
+      Real3 const& x,
+      Span<int const> candidates,
+      RimlsParams const& params,
+      bool twoSided,
+      real& outDistance,
+      Real3& outGradX,
+      DynamicArray<int>* outVertexIndices = nullptr,
+      DynamicArray<Real3>* outVertexGrads = nullptr,
+      real* outLift = nullptr) const;
+
+  /**
    * @brief Evaluates the contact fields of a query point against the surface, in the form that
    * the contact pipeline uses for deformable colliders: a material point of the collider that the
    * contact is attached to, and the Jacobian of its position with respect to the vertex positions.
@@ -212,6 +261,9 @@ class RimlsMesh {
    * distance and of the material point.
    * @param[out] outVertexJacs M_j of each vertex in outVertexIndices, 1-to-1, row-major.
    * @param[in] slipNormal Optional: the normal n of the plane of the slip, or nullptr for ĝ.
+   * @param[in] twoSided Whether the contact distance is |d| rather than d: the side of the lift of
+   * the distance past the edges of the surface (see @ref EvaluateWithEdgeFade), which the distance
+   * and the Jacobians include.
    *
    * @return False if no candidate is within the support radius of x, or the gradient vanishes.
    */
@@ -225,7 +277,8 @@ class RimlsMesh {
       Real3& outGradX,
       DynamicArray<int>& outVertexIndices,
       DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
-      Real3 const* slipNormal = nullptr) const;
+      Real3 const* slipNormal = nullptr,
+      bool twoSided = false) const;
 
  private:
   // Recomputes the normal of a vertex from the positions.

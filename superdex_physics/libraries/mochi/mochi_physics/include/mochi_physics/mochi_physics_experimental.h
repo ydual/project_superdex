@@ -660,6 +660,20 @@ struct ImlsColliderParams {
    * leaves the margin for it.
    */
   real selfContactExclusionRadius = 0_r;
+
+  /**
+   * @brief Where contacts fade out past the edges of the surface. The surface extends past its
+   * free edges, such as those of a sheet, by up to the radius, where no material is. Contacts
+   * there have little support: the vertices near them are far, near the radius. As the support
+   * weight (the sum of the compact weights of the vertices) drops from that of a single vertex at
+   * edgeFadeBegin of the radius to that of one at edgeFadeEnd, the distance of a contact grows
+   * smoothly by up to a twentieth of the radius, so that its penalty and friction fade out.
+   * Contacts with any vertex within edgeFadeBegin of the radius are unchanged. Contacts that
+   * penetrate the extension deeper than the lift keep part of their force. 0 for edgeFadeEnd turns
+   * the fade off.
+   */
+  real edgeFadeBegin = 0.7_r;
+  real edgeFadeEnd = 0.9_r;
 };
 
 /**

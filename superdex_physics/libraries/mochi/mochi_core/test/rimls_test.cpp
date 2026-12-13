@@ -477,3 +477,134 @@ TEST(RimlsMesh, ContactJacobiansReproduceDistanceGradient) {
     }
   }
 }
+
+// Past the edge of an open surface, where the support weakens, the distance is lifted smoothly,
+// and its gradients are exact.
+TEST(RimlsMesh, EdgeFadeLiftsDistancePastEdge) {
+  DynamicArray<Real3> positions;
+  DynamicArray<Int3> tris;
+  MakeGridMesh(8, 0.15_r, positions, tris);
+  int const numVertices = static_cast<int>(positions.size());
+  RimlsMesh mesh(numVertices, MakeConstSpan(tris));
+  mesh.UpdatePositions(MakeConstSpan(positions));
+  DynamicArray<int> const candidates = AllIndices(numVertices);
+  RimlsParams const params{
+      .radius = 0.4_r, .sigmaR = 0.3_r, .sigmaN = 0.5_r, .edgeFadeBegin = 0.7_r, .edgeFadeEnd = 0.9_r};
+  RimlsParams noFade = params;
+  noFade.edgeFadeEnd = 0_r;
+
+  // Over the surface, the support is strong: no lift.
+  for (Real3 const& x : {Real3{0.05_r, 0.12_r, 0.14_r}, Real3{0.62_r, 0.07_r, -0.02_r}}) {
+    real d = 0_r;
+    real dFaded = 0_r;
+    real lift = 1_r;
+    Real3 grad;
+    Real3 gradFaded;
+    ASSERT_TRUE(mesh.Evaluate(x, MakeConstSpan(candidates), params, d, grad));
+    for (bool const twoSided : {false, true}) {
+      ASSERT_TRUE(mesh.EvaluateWithEdgeFade(
+          x, MakeConstSpan(candidates), params, twoSided, dFaded, gradFaded, nullptr, nullptr, &lift));
+      EXPECT_EQ(lift, 0_r);
+      EXPECT_EQ(d, dFaded);
+      ExpectNear3(grad, gradFaded, 0_r, "grad");
+    }
+  }
+
+  // Past the edge at x = 0.6, within the fade, on both sides of the extended surface.
+  for (Real3 const& x : {Real3{0.92_r, 0.07_r, 0.03_r}, Real3{0.92_r, 0.07_r, -0.03_r}}) {
+    for (bool const twoSided : {false, true}) {
+      real d = 0_r;
+      real dFaded = 0_r;
+      real lift = 0_r;
+      Real3 grad;
+      Real3 gradFaded;
+      DynamicArray<int> indices;
+      DynamicArray<Real3> vertexGrads;
+      ASSERT_TRUE(mesh.Evaluate(x, MakeConstSpan(candidates), noFade, d, grad));
+      ASSERT_TRUE(mesh.EvaluateWithEdgeFade(
+          x,
+          MakeConstSpan(candidates),
+          params,
+          twoSided,
+          dFaded,
+          gradFaded,
+          &indices,
+          &vertexGrads,
+          &lift));
+      ASSERT_GT(lift, 0_r);
+      ASSERT_LT(lift, 0.05_r * params.radius);
+      real const side = (twoSided && d < 0_r) ? -1_r : 1_r;
+      EXPECT_NEAR(dFaded, d + side * lift, 1e-12_r);
+
+      auto fadedDistance = [&](RimlsMesh const& m, Real3 const& y) {
+        real value = 0_r;
+        Real3 g;
+        EXPECT_TRUE(
+            m.EvaluateWithEdgeFade(y, MakeConstSpan(candidates), params, twoSided, value, g));
+        return value;
+      };
+      Real3 fdX;
+      for (int c = 0; c < 3; ++c) {
+        Real3 delta = {};
+        delta[c] = kEps;
+        fdX[c] = (fadedDistance(mesh, x + delta) - fadedDistance(mesh, x - delta)) / (2 * kEps);
+      }
+      ExpectNear3(fdX, gradFaded, kTol, "faded grad x");
+      // The vertices of the support, which the lift depends on too.
+      RimlsMesh moved = mesh;
+      for (size_t i = 0; i < indices.size(); ++i) {
+        int const v = indices[i];
+        Real3 fdV;
+        for (int c = 0; c < 3; ++c) {
+          Real3 p = positions[v];
+          p[c] += kEps;
+          moved.SetPosition(v, p);
+          real const plus = fadedDistance(moved, x);
+          p[c] -= 2 * kEps;
+          moved.SetPosition(v, p);
+          real const minus = fadedDistance(moved, x);
+          moved.SetPosition(v, positions[v]);
+          fdV[c] = (plus - minus) / (2 * kEps);
+        }
+        ExpectNear3(fdV, vertexGrads[i], kTol, "faded grad vertex");
+      }
+
+      // The contact fields take the lifted distance.
+      DynamicArray<int> pointVertices;
+      DynamicArray<real> pointWeights;
+      ASSERT_TRUE(
+          mesh.MaterialPoint(x, MakeConstSpan(candidates), params, pointVertices, pointWeights));
+      real dContact = 0_r;
+      Real3 gradContact;
+      DynamicArray<int> contactIndices;
+      DynamicArray<NdArray<real, 3, 3>> jacs;
+      ASSERT_TRUE(mesh.EvaluateContact(
+          x,
+          MakeConstSpan(candidates),
+          params,
+          MakeConstSpan(pointVertices),
+          MakeConstSpan(pointWeights),
+          dContact,
+          gradContact,
+          contactIndices,
+          jacs,
+          nullptr,
+          twoSided));
+      EXPECT_EQ(dFaded, dContact);
+      ExpectNear3(gradFaded, gradContact, 0_r, "contact grad");
+    }
+  }
+
+  // The lift grows away from the edge.
+  real liftNear = 0_r;
+  real liftFar = 0_r;
+  real d = 0_r;
+  Real3 grad;
+  ASSERT_TRUE(mesh.EvaluateWithEdgeFade(
+      Real3{0.9_r, 0.07_r, 0.03_r}, MakeConstSpan(candidates), params, true, d, grad, nullptr,
+      nullptr, &liftNear));
+  ASSERT_TRUE(mesh.EvaluateWithEdgeFade(
+      Real3{0.94_r, 0.07_r, 0.03_r}, MakeConstSpan(candidates), params, true, d, grad, nullptr,
+      nullptr, &liftFar));
+  EXPECT_LT(liftNear, liftFar);
+}

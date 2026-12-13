@@ -389,8 +389,13 @@ void QueryRimlsCollider(
             real distance = 0_r;
             Real3 grad;
             if (!candidates.empty() &&
-                collider.meshStageStart.Evaluate(
-                    x, MakeConstSpan(candidates), collider.params, distance, grad)) {
+                collider.meshStageStart.EvaluateWithEdgeFade(
+                    x,
+                    MakeConstSpan(candidates),
+                    collider.params,
+                    collider.twoSided,
+                    distance,
+                    grad)) {
               real const side = (collider.twoSided && distance < 0_r) ? -1_r : 1_r;
               outSdf.val[i] = side * distance - thickness;
               outSdf.grad[i] = side * grad;
@@ -477,10 +482,11 @@ void QueryRimlsCollider(
           gatherCandidates(i, x0, collider.hashTableStageStart, stageStartCandidates);
           real distanceStageStart = 0_r;
           hasSlipNormal = !stageStartCandidates.empty() &&
-              collider.meshStageStart.Evaluate(
+              collider.meshStageStart.EvaluateWithEdgeFade(
                   x0,
                   MakeConstSpan(stageStartCandidates),
                   collider.params,
+                  collider.twoSided,
                   distanceStageStart,
                   slipNormal);
         }
@@ -495,7 +501,8 @@ void QueryRimlsCollider(
                 grad,
                 vertexIndices,
                 vertexJacs,
-                hasSlipNormal ? &slipNormal : nullptr)) {
+                hasSlipNormal ? &slipNormal : nullptr,
+                collider.twoSided)) {
           continue;
         }
 
@@ -620,7 +627,8 @@ static bool ComputeRimlsStageStartJacobian(
   auto evaluate = [&](Real3 const& at, real& outDistance, Real3& outGrad, DynamicArray<real>& w) {
     outDistance = 0_r;
     outGrad = {};
-    scratch.Evaluate(at, MakeConstSpan(candidates), params, outDistance, outGrad);
+    scratch.EvaluateWithEdgeFade(
+        at, MakeConstSpan(candidates), params, collider.twoSided, outDistance, outGrad);
     weightsAt(at, w);
   };
   for (int variable = 0; variable <= numVertices; ++variable) {
@@ -929,7 +937,8 @@ Real3 AddRimlsGradientAdjoint(
   real distance = 0_r;
   Real3 grad;
   if (candidates.empty() ||
-      !mesh.Evaluate(x, MakeConstSpan(candidates), rimls.params, distance, grad)) {
+      !mesh.EvaluateWithEdgeFade(
+          x, MakeConstSpan(candidates), rimls.params, rimls.twoSided, distance, grad)) {
     return {};
   }
   real const side = (rimls.twoSided && distance < 0_r) ? -1_r : 1_r;
@@ -943,10 +952,11 @@ Real3 AddRimlsGradientAdjoint(
   Real3 grads[2];
   for (int k = 0; k < 2; ++k) {
     Real3 const xk = x + (k == 0 ? h : -h) * direction;
-    if (!mesh.Evaluate(
+    if (!mesh.EvaluateWithEdgeFade(
             xk,
             MakeConstSpan(candidates),
             rimls.params,
+            rimls.twoSided,
             distance,
             grads[k],
             &vertices[k],
@@ -1154,8 +1164,21 @@ void Enable(
       "IMLS collider sigmaR and sigmaN must be positive.");
   MOCHI_ERROR_RETURN(error);
 
+  MOCHI_ERROR_IF_NOT(
+      params.edgeFadeEnd == 0_r ||
+          (params.edgeFadeBegin >= 0_r && params.edgeFadeEnd > params.edgeFadeBegin &&
+           params.edgeFadeEnd <= 1_r),
+      error,
+      "IMLS collider edge fade: edgeFadeEnd must be at most 1 and exceed edgeFadeBegin, which "
+      "must not be negative, or be 0 to turn the fade off.");
+  MOCHI_ERROR_RETURN(error);
+
   rimls::RimlsParams const rimlsParams{
-      .radius = params.radius, .sigmaR = params.sigmaR, .sigmaN = params.sigmaN};
+      .radius = params.radius,
+      .sigmaR = params.sigmaR,
+      .sigmaN = params.sigmaN,
+      .edgeFadeBegin = params.edgeFadeBegin,
+      .edgeFadeEnd = params.edgeFadeEnd};
   MOCHI_ERROR_IF(
       params.selfContact && params.selfContactExclusionRadius != 0_r &&
           !(params.selfContactExclusionRadius > params.radius),
