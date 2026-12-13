@@ -936,6 +936,14 @@ void mochi::ValidateShellDifferentiabilitySupport(
       error,
       "Differentiable shells do not support recentering. Set RecenteringParams::useRecentering = "
       "false on the shell.");
+  // The back-propagation of contacts with a deformable point cloud is missing: the own contacts
+  // of a shell must be on its RIMLS surface.
+  MOCHI_ERROR_IF(
+      reg.get<CPointCloudColliderParams const>(e).selfContact &&
+          !reg.all_of<TagRimlsSelfContact>(e),
+      error,
+      "Differentiable shells do not support point-cloud self-contact "
+      "(PointCloudColliderParams::selfContact). Use ImlsColliderParams::selfContact instead.");
 }
 
 void mochi::ValidateSoftDifferentiabilitySupport(

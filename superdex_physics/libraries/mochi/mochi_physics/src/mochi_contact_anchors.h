@@ -37,9 +37,17 @@ struct CContactSamples;
 // its positions are relative to that feature. Set by the RIMLS collider (see CRimlsCollider).
 struct TagDeformableFrictionAnchors {};
 
+// Tags an actor whose RIMLS surface has self-contact (see CRimlsCollider::selfExclusionRadius): its
+// own contacts are on the surface. Without it, the own contacts of a shell with a RIMLS surface are
+// those of its point cloud (see PointCloudColliderParams::selfContact), which keep no anchors.
+struct TagRimlsSelfContact {};
+
 // Registry access of the friction anchor systems: whether a collider keeps friction anchors.
 using FrictionAnchorReg = ecs::PartialRegistry<
-    TagRigidActor const, TagStaticActor const, TagDeformableFrictionAnchors const>;
+    TagRigidActor const,
+    TagStaticActor const,
+    TagDeformableFrictionAnchors const,
+    TagRimlsSelfContact const>;
 
 // Whether contacts with the collider keep friction anchors, and so can use elasto-plastic friction:
 // rigid colliders, static or dynamic, whose local frame follows the material, and the deformable
@@ -47,6 +55,18 @@ using FrictionAnchorReg = ecs::PartialRegistry<
 // varies for sync contact.
 [[nodiscard]] inline bool HasFrictionAnchors(FrictionAnchorReg reg, entt::entity collider) {
   return reg.any_of<TagRigidActor, TagStaticActor, TagDeformableFrictionAnchors>(collider);
+}
+
+// Whether the contacts of a colliding actor with a collider keep friction anchors: those of a
+// collider that keeps them (see HasFrictionAnchors), but for the own contacts of an actor whose
+// deformable anchors are on a RIMLS surface without self-contact (see TagRimlsSelfContact).
+[[nodiscard]] inline bool
+HasFrictionAnchors(FrictionAnchorReg reg, entt::entity colliding, entt::entity collider) {
+  if (reg.any_of<TagRigidActor, TagStaticActor>(collider)) {
+    return true;
+  }
+  return reg.all_of<TagDeformableFrictionAnchors>(collider) &&
+      (colliding != collider || reg.all_of<TagRimlsSelfContact>(collider));
 }
 
 // Friction anchor of a colliding contact sample on a collider: a material point of the collider.

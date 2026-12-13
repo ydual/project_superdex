@@ -5299,7 +5299,7 @@ static real IslandContactTrustMargin(entt::registry& reg, entt::entity island) {
       ContactParams const pairParams =
           GetContactPairParams(reg, colliding, collision.colliderEntity);
       ContactEvalConfig const config = MakeContactEvalConfigForCollider(
-          collidingConfig, reg, collision.colliderEntity, pairParams);
+          collidingConfig, reg, colliding, collision.colliderEntity, pairParams);
       CollisionResponseResult response;
       response.ResizeNoInit(isize(query.sampleIndices), true, false, false);
       ComputeCollisionResponse<GradTarget::Current>(

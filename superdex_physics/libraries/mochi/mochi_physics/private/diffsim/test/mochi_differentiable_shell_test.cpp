@@ -47,7 +47,12 @@ using test::Rollout;
 class ShellGradient : public test::DeformableGradientTest {
  public:
   // A square sheet in the xz plane, at height y, with velocity-regularized friction.
-  Actor* CreateSheet(real y, int cells = kCells, real size = kSize, Real2 xz = {}) {
+  Actor* CreateSheet(
+      real y,
+      int cells = kCells,
+      real size = kSize,
+      Real2 xz = {},
+      bool pointCloudSelfContact = false) {
     auto&& [coordinates, connectivity] =
         UniformSquareTriangularMeshData(Int2{cells, cells}, Real2{size, size}, /*axis*/ 1);
     ShellActorParams params;
@@ -60,7 +65,7 @@ class ShellGradient : public test::DeformableGradientTest {
     params.contact.coulombFrictionCoefficient = 0.5_r;
     params.contact.preferElastoPlasticFriction = false;
     params.pointCloudCollider.radius = 5e-3_r;
-    params.pointCloudCollider.selfContact = false;
+    params.pointCloudCollider.selfContact = pointCloudSelfContact;
     Actor* sheet = CreateShellActor(_scene, params, test::ExpectOK{});
     sheet->RegisterQueryAndCompute(QueryType::NodePositions, test::ExpectOK{});
     RecenteringParams recentering = sheet->GetRecenteringParams();
@@ -616,6 +621,30 @@ TEST_F(ShellGradient, RejectsRecentering) {
   Error error;
   MakeSceneDifferentiable(_scene, error);
   EXPECT_FALSE(error.IsOK());
+}
+
+// The back-propagation of the own contacts of a shell on its point cloud is missing: a shell whose
+// IMLS surface leaves its self-contact to its point cloud is rejected, whether the scene becomes
+// differentiable before or after the surface is enabled.
+TEST_F(ShellGradient, RejectsPointCloudSelfContactOfImlsShell) {
+  Actor* sheet = CreateSheet(1_r, kCells, kSize, {}, /*pointCloudSelfContact*/ true);
+  EnableImlsCollider(sheet, ImlsColliderParams{.radius = 2.5_r * kSize / kCells}, test::ExpectOK{});
+  Error error;
+  MakeSceneDifferentiable(_scene, error);
+  EXPECT_FALSE(error.IsOK());
+}
+
+TEST_F(ShellGradient, RejectsPointCloudSelfContactOfImlsShellInDifferentiableScene) {
+  MakeDifferentiable();
+  Actor* sheet = CreateSheet(1_r, kCells, kSize, {}, /*pointCloudSelfContact*/ true);
+  Error error;
+  EnableImlsCollider(sheet, ImlsColliderParams{.radius = 2.5_r * kSize / kCells}, error);
+  EXPECT_FALSE(error.IsOK());
+  // With self-contact on the IMLS surface, the point cloud's is unused.
+  EnableImlsCollider(
+      sheet,
+      ImlsColliderParams{.radius = 2.5_r * kSize / kCells, .selfContact = true},
+      test::ExpectOK{});
 }
 
 #endif // MOCHI_USE_DOUBLE_PRECISION

@@ -922,11 +922,15 @@ template RimlsSampleFrame mochi::GetRimlsSampleFrame<TimeStep::StageStart>(
   Get the query function pointer for full collision detection (points and distances)
 */
 template <TimeStep kTimeStep>
-static auto GetQueryFuncForPointsAndSdf(entt::registry const& reg, entt::entity collider) {
+static auto GetQueryFuncForPointsAndSdf(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider) {
   auto const colliderType = reg.get<CColliderInfo const>(collider).type;
   auto queryFunc = &QueryBasicShape<CBoxCollider>;
-  // A RIMLS surface replaces the query of the collider type.
-  if (reg.all_of<CRimlsCollider>(collider)) {
+  // A RIMLS surface replaces the query of the collider type, but for the own contacts of a shell
+  // whose surface has no self-contact, which are those of its point cloud.
+  if (rimls_contact::UsesRimlsSurface(reg, colliding, collider)) {
     return &QueryRimls<kTimeStep>;
   }
   switch (colliderType) {
@@ -1533,10 +1537,11 @@ static void DetectCollisionsWithSingleCollider(
   // Only mapped colliders have Jacobians that aren't rotations. A RIMLS surface replaces the mapped
   // SDF of a soft collider.
   outResult.isNormalCollidingUnitary =
-      !reg.all_of<CSdfMapping<kTimeStep>>(collider) || reg.all_of<CRimlsCollider>(collider);
+      !reg.all_of<CSdfMapping<kTimeStep>>(collider) ||
+      rimls_contact::UsesRimlsSurface(reg, colliding, collider);
 
   // Run the collision query.
-  auto queryFunc = GetQueryFuncForPointsAndSdf<kTimeStep>(reg, collider);
+  auto queryFunc = GetQueryFuncForPointsAndSdf<kTimeStep>(reg, colliding, collider);
   queryFunc(
       reg,
       collider,
@@ -1615,7 +1620,7 @@ static void EvalStageStartContactWithSingleCollider(
     detectionParams.tolerance = kInf;
     Sphere colliderBounds(Real3{}, kInf);
     bool isSdfGradUnitary{};
-    auto queryFunc = GetQueryFuncForPointsAndSdf<TimeStep::StageStart>(reg, collider);
+    auto queryFunc = GetQueryFuncForPointsAndSdf<TimeStep::StageStart>(reg, colliding, collider);
     queryFunc(
         reg,
         collider,
@@ -1640,7 +1645,7 @@ static void EvalStageStartContactWithSingleCollider(
 
     MOCHI_ASSERT_VERBOSE(
         isSdfGradUnitary == outResult.isSdfGradUnitary, "Inconsistent isSdfGradUnitary flags");
-  } else if (reg.all_of<CRimlsCollider>(collider)) {
+  } else if (rimls_contact::UsesRimlsSurface(reg, colliding, collider)) {
     QueryRimlsPointsOnly(
         reg,
         collider,
@@ -4435,10 +4440,11 @@ struct ContactAssemblyPair {
 ContactEvalConfig mochi::MakeContactEvalConfigForCollider(
     ContactEvalConfig config,
     ContactAssemblyReg reg,
+    entt::entity colliding,
     entt::entity collider,
     ContactParams const& pairParams) {
   config.elastoPlasticFriction = config.elastoPlasticFriction &&
-      HasFrictionAnchors(reg, collider) && pairParams.preferElastoPlasticFriction;
+      HasFrictionAnchors(reg, colliding, collider) && pairParams.preferElastoPlasticFriction;
   return config;
 }
 
@@ -4734,6 +4740,7 @@ static void AssembleContactPairRanges(
       ContactEvalConfig const configPair = MakeContactEvalConfigForCollider(
           MakeContactEvalConfigForColliding(simParams, reg, entity0, psdDRes, useFittedHessian),
           reg,
+          entity0,
           entity1,
           contactParams);
       bool const reportsNonPotential = pair.reportsNonPotential;
@@ -4868,7 +4875,9 @@ static void AssembleContactPairRanges(
         CRimlsCollider const* rimlsCollider = nullptr;
         CRimlsCollider::FrozenContacts const* rimlsFrozen = nullptr;
         if constexpr (kGradTarget == GradTarget::Previous) {
-          rimlsCollider = assemRes ? reg.try_get<CRimlsCollider const>(entity1) : nullptr;
+          rimlsCollider = assemRes && rimls_contact::UsesRimlsSurface(reg, entity0, entity1)
+              ? reg.try_get<CRimlsCollider const>(entity1)
+              : nullptr;
           rimlsFrozen = (rimlsCollider && rimlsCollider->frozen)
               ? rimlsCollider->FindFrozenContacts(entity0)
               : nullptr;
@@ -5429,7 +5438,7 @@ void mochi::AssembleAsyncSkinnedContact(
             query,
             pairParams,
             MakeContactEvalConfigForCollider(
-                forceOnlyConfig, reg, collision.colliderEntity, pairParams),
+                forceOnlyConfig, reg, e, collision.colliderEntity, pairParams),
             intState.dtStage,
             false,
             true,
@@ -5643,7 +5652,8 @@ void mochi::AdvanceFrictionAnchorOffsets(
         AdvanceAnchorOffsets(
             collision.collisionResult,
             pairParams,
-            MakeContactEvalConfigForCollider(config, reg, collision.colliderEntity, pairParams));
+            MakeContactEvalConfigForCollider(
+                config, reg, e, collision.colliderEntity, pairParams));
       }
     }
   }
@@ -6023,11 +6033,11 @@ void mochi::UpdateStageStartDataPipeline(
 }
 
 // Whether the contacts of a colliding actor with a collider use elasto-plastic friction, in a scene
-// that allows it: the collider keeps friction anchors, and the pair prefers it. Only these contacts
-// have anchor offsets and keep anchors.
+// that allows it: the pair keeps friction anchors (see HasFrictionAnchors), and it prefers it. Only
+// these contacts have anchor offsets and keep anchors.
 static bool
 UsesFrictionAnchors(ContactAssemblyReg reg, entt::entity colliding, entt::entity collider) {
-  return HasFrictionAnchors(reg, collider) &&
+  return HasFrictionAnchors(reg, colliding, collider) &&
       CombinePreferElastoPlasticFriction(
              reg.get<CContactParams const>(colliding),
              reg.get<CContactParams const>(collider),

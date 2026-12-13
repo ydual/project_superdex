@@ -543,7 +543,7 @@ void TestIslandsAfterTouch(
          reg.view<CActiveCollisions<kIsSync, TimeStep::Current> const>().each()) {
       for (auto const& collision : collisions) {
         if (!collision.collisionResult.Empty() &&
-            HasFrictionAnchors(reg, collision.colliderEntity) &&
+            HasFrictionAnchors(reg, e, collision.colliderEntity) &&
             GetContactPairParams(reg, e, collision.colliderEntity).preferElastoPlasticFriction) {
           return true;
         }

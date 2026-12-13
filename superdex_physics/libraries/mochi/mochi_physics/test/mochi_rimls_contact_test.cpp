@@ -838,8 +838,13 @@ struct FoldedStrip {
   static constexpr real kBendLength = std::numbers::pi_v<real> * kBendRadius;
 };
 
-// Sets outRest to the rest positions of the nodes, flat.
-Actor* CreateFoldedStrip(Scene* scene, bool selfContact, DynamicArray<Real3>& outRest) {
+// Sets outRest to the rest positions of the nodes, flat. With pointCloudSelfContact, the strip's own
+// contacts are those of its point cloud rather than of its IMLS surface.
+Actor* CreateFoldedStrip(
+    Scene* scene,
+    bool selfContact,
+    DynamicArray<Real3>& outRest,
+    bool pointCloudSelfContact = false) {
   using S = FoldedStrip;
   auto&& [coordinates, connectivity] = UniformSquareTriangularMeshData(
       Int2{S::kCellsX, 4}, Real2{S::kLength, 4 * S::kEdge}, /*axis*/ 1);
@@ -853,7 +858,7 @@ Actor* CreateFoldedStrip(Scene* scene, bool selfContact, DynamicArray<Real3>& ou
       Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
   params.material = ShellMaterialParamsFrom3dIsotropic(1e5_r, 0.3_r, 500_r, 2e-3_r, ErrorAssert{});
   params.pointCloudCollider.radius = S::kRadius;
-  params.pointCloudCollider.selfContact = false;
+  params.pointCloudCollider.selfContact = pointCloudSelfContact;
   params.contact.penaltyCoefficient = 1e7_r;
   params.contact.coulombFrictionCoefficient = 0.3_r;
   Actor* strip = CreateShellActor(scene, params, ErrorAssert{});
@@ -923,6 +928,72 @@ TEST_F(MochiRimlsSelfContactScene, FoldedStripRestsOnItself) {
     }
     _scene->DestroyActor(strip);
   }
+}
+
+// A folded strip whose own contacts are those of its point cloud, while a soft block dropped on its
+// upper half collides with its IMLS surface, and the same strip with self-contact on its IMLS
+// surface. Either way, the upper half rests on the lower one, about a point radius above it, and
+// the block rests on the upper half at the same height: its contacts with the strip are on the IMLS
+// surface in both.
+TEST_F(MochiRimlsSelfContactScene, FoldedStripWithPointCloudSelfContactCarriesSoftBlock) {
+  using S = FoldedStrip;
+  real constexpr kBlockSize = 0.08_r;
+  real blockGap[2] = {};
+  for (bool const pointCloudSelfContact : {true, false}) {
+    SCOPED_TRACE(pointCloudSelfContact ? "point-cloud self-contact" : "IMLS self-contact");
+    DynamicArray<Real3> rest;
+    Actor* strip = CreateFoldedStrip(
+        _scene, /*selfContact*/ !pointCloudSelfContact, rest, pointCloudSelfContact);
+    strip->RegisterQuery(QueryType::ContactPoints, ErrorAssert{});
+    auto&& [coordinates, connectivity] =
+        UniformCubeTetMeshData(Int3{3, 3, 3}, Real3{kBlockSize, kBlockSize, kBlockSize});
+    SoftActorParams params;
+    params.name = "Block";
+    params.shape = _scene->GetContext()->CreateTetMeshShape(
+        Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+    params.material.density = 300_r;
+    params.material.type = SoftMaterialType::NeoHookean;
+    params.material.neoHookean.youngsModulus = 1e5_r;
+    params.material.neoHookean.poissonRatio = 0.3_r;
+    // Just above the flat part of the upper half, which is 2 kBendRadius above the ground at first,
+    // over x in [-0.3, -0.22].
+    real const top = 2_r * S::kBendRadius + 2_r * S::kRadius;
+    params.worldFromLocal.SetTranslation(Real3{-0.3_r, top + 5e-3_r, -kBlockSize / 2});
+    params.contact.coulombFrictionCoefficient = 0.3_r;
+    ExperimentalSoftActorParams experimentalParams;
+    experimentalParams.colliderType = ColliderType::Sdf;
+    Actor* block = CreateSoftActor(_scene, params, experimentalParams, ErrorAssert{});
+    EnableImlsCollider(
+        block, ImlsColliderParams{.radius = 2.5_r * kBlockSize / 3_r}, ErrorAssert{});
+
+    Run(1_r);
+    // The flat parts of the halves, away from the bend, and the part of the upper one under the
+    // block.
+    real const lowerHalf = MeanHeight(*strip, rest, -0.5_r, -0.3_r);
+    real const upperHalf = MeanHeight(*strip, rest, S::kBendLength + 0.1_r, 0.5_r);
+    real const underBlock =
+        MeanHeight(*strip, rest, S::kBendLength + 0.22_r, S::kBendLength + 0.3_r);
+    EXPECT_NEAR(lowerHalf, 0_r, 0.1_r * S::kRadius);
+    EXPECT_NEAR(upperHalf - lowerHalf, S::kRadius, 0.3_r * S::kRadius);
+    real blockBottom = std::numeric_limits<real>::infinity();
+    for (Real3 const& node : test::GetWorldNodePositions(*block, kSpaceDim3)) {
+      blockBottom = Min(blockBottom, node[1]);
+    }
+    blockGap[pointCloudSelfContact ? 0 : 1] = blockBottom - underBlock;
+    EXPECT_GT(blockBottom - underBlock, 0.2_r * S::kRadius);
+
+    int numSelf = 0;
+    int numBlock = 0;
+    for (ContactPoint const& contact : strip->GetContactPointsWorld(ErrorAssert{})) {
+      numSelf += (contact.actorA == strip->GetHandle() && contact.actorB == strip->GetHandle());
+      numBlock += (contact.actorA == block->GetHandle() || contact.actorB == block->GetHandle());
+    }
+    EXPECT_GT(numSelf, 0);
+    EXPECT_GT(numBlock, 0);
+    _scene->DestroyActor(block);
+    _scene->DestroyActor(strip);
+  }
+  EXPECT_NEAR(blockGap[0], blockGap[1], 1e-3_r);
 }
 
 // A strip of shell folded in two at rest, over a bend at x = 0 tighter than the self-contact

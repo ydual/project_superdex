@@ -19,6 +19,7 @@
 #include "mochi_active_collisions.h"
 #include "mochi_contact.h"
 #include "mochi_deformable.h"
+#include "mochi_differentiable.h"
 #include "mochi_discretization_components.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_shell.h"
@@ -1031,6 +1032,7 @@ namespace rimls_contact {
 void InitializeOnce(entt::registry& reg) {
   ecs::RegisterComponent<CRimlsCollider>(reg);
   ecs::RegisterComponent<TagDeformableFrictionAnchors>(reg);
+  ecs::RegisterComponent<TagRimlsSelfContact>(reg);
 }
 
 static void EnableForShell(
@@ -1185,6 +1187,15 @@ void Enable(
       error,
       "IMLS self-contact exclusion radius must exceed the support radius, or be 0 for the default.");
   MOCHI_ERROR_RETURN(error);
+  // Without self-contact on the surface, a shell's own contacts are those of its point cloud, which
+  // differentiable scenes do not support (see ValidateShellDifferentiabilitySupport).
+  MOCHI_ERROR_IF(
+      isShell && !params.selfContact && reg.try_ctx<TagDifferentiableScene>() &&
+          reg.get<CPointCloudColliderParams const>(e).selfContact,
+      error,
+      "Differentiable shells do not support point-cloud self-contact "
+      "(PointCloudColliderParams::selfContact). Use ImlsColliderParams::selfContact instead.");
+  MOCHI_ERROR_RETURN(error);
   if (isShell) {
     EnableForShell(reg, e, rimlsParams, error);
   } else {
@@ -1207,6 +1218,12 @@ void Enable(
       collider);
   // Contacts are positioned relative to their material point, which follows the material.
   reg.emplace_or_replace<TagDeformableFrictionAnchors>(e);
+  // Without self-contact on the surface, a shell's own contacts are those of its point cloud.
+  if (collider.selfExclusionRadius > 0_r) {
+    reg.emplace_or_replace<TagRimlsSelfContact>(e);
+  } else {
+    reg.remove<TagRimlsSelfContact>(e);
+  }
 }
 } // namespace rimls_contact
 

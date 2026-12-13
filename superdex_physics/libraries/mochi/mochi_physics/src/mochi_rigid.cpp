@@ -204,7 +204,8 @@ template <GradTarget kGradTarget>
         Interval<int>{0, numPoints},
         contactQuery,
         contactParams,
-        MakeContactEvalConfigForCollider(config, reg, collision.colliderEntity, contactParams),
+        MakeContactEvalConfigForCollider(
+            config, reg, e, collision.colliderEntity, contactParams),
         intState.dtStage,
         sample.weights,
         comColliderSpace,

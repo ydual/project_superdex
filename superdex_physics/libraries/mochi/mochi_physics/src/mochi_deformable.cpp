@@ -482,7 +482,8 @@ static void ComputeAsyncContactResponseImpl(
     // With GradTarget::Previous, the force is the gradient of the contact energy wrt the stage-start
     // contact point, which the same interpolation maps to the stage-start displacements.
     ContactEvalConfig const colliderConfig =
-        MakeContactEvalConfigForCollider(config, reg, collisions[c].colliderEntity, contactParams);
+        MakeContactEvalConfigForCollider(
+            config, reg, e, collisions[c].colliderEntity, contactParams);
     if (gradTarget == GradTarget::Previous) {
       ComputeCollisionResponse<GradTarget::Previous>(
           contactQuery,

@@ -200,7 +200,7 @@ static void AddPerCollisionMissingStageStartContacts(
 
   // Identify collider type. A RIMLS surface replaces the mapped SDF of a soft collider, and its
   // contacts have collider features and integration weights like those of point-cloud colliders.
-  bool const isRimlsCollider = reg.all_of<CRimlsCollider>(collider);
+  bool const isRimlsCollider = rimls_contact::UsesRimlsSurface(reg, colliding, collider);
   bool const isMappedCollider = !isRimlsCollider &&
       reg.try_get<CSdfMapping<TimeStep::Current> const>(collider) != nullptr;
   bool const isPointCloudCollider =

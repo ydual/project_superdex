@@ -194,7 +194,7 @@ static void AccumulateRigidContactForceAdjoints(
     // anchor offsets.
     ContactParams const params = GetContactPairParams(reg, e, collider);
     ContactEvalConfig const colliderConfig =
-        MakeContactEvalConfigForCollider(config, reg, collider, params);
+        MakeContactEvalConfigForCollider(config, reg, e, collider, params);
     bool const readsAnchors = outAnchorGrad && ReadsFrictionAnchors(params, colliderConfig);
     response.ResizeNoInit(numContacts, false, false, true, readsAnchors);
     ComputeCollisionResponse<kGradTarget>(
@@ -384,7 +384,7 @@ void AccumulateAnchorAdvanceAdjoints(
     AdvanceAnchorOffsetsVjp(
         result,
         params,
-        MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
+        MakeContactEvalConfigForCollider(advanceConfig, reg, e, collider, params),
         MakeSpan(wBar));
 
     // dw/dp = I with p at the end of the step (q_{n+1}), dw/dp0 = -I with p0 at its stage start
@@ -498,7 +498,7 @@ void AccumulateSolveAnchorAdjoints(
     }
     ContactParams const params = GetContactPairParams(reg, e, collider);
     ContactEvalConfig const colliderConfig =
-        MakeContactEvalConfigForCollider(config, reg, collider, params);
+        MakeContactEvalConfigForCollider(config, reg, e, collider, params);
     if (!ReadsFrictionAnchors(params, colliderConfig)) {
       continue;
     }
@@ -732,7 +732,7 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
       AdvanceAnchorOffsetsVjp(
           result,
           params,
-          MakeContactEvalConfigForCollider(advanceConfig, reg, collider, params),
+          MakeContactEvalConfigForCollider(advanceConfig, reg, e, collider, params),
           MakeSpan(wBar),
           MakeSpan(gBar));
       VMatrix3x3r const colliderFromColliding =
@@ -861,7 +861,7 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
       }
       ContactParams const params = GetContactPairParams(reg, e, collider);
       ContactEvalConfig const colliderConfig =
-          MakeContactEvalConfigForCollider(config, reg, collider, params);
+          MakeContactEvalConfigForCollider(config, reg, e, collider, params);
       // df/dz_n, the derivative of the per-unit-area force with respect to the anchor offset.
       response.ResizeNoInit(numContacts, false, false, false, true);
       ComputeCollisionResponse<GradTarget::Current>(

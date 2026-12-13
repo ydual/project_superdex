@@ -17,6 +17,7 @@
 #pragma once
 
 #include "mochi_common_components.h"
+#include "mochi_contact_anchors.h"
 #include "mochi_ecs.h"
 
 #include <mochi_core/contact/contact_types.h>
@@ -451,6 +452,16 @@ void UnfreezeRimlsContacts(entt::registry& reg, Span<entt::entity const> actors)
 
 namespace rimls_contact {
 void InitializeOnce(entt::registry& reg);
+
+/// @brief Whether the contacts of a colliding actor with a collider are on the collider's RIMLS
+/// surface: those of every actor with a collider that has one, but for the own contacts of a shell
+/// whose surface has no self-contact (see TagRimlsSelfContact), which are those of its point cloud
+/// (see PointCloudColliderParams::selfContact).
+[[nodiscard]] inline bool
+UsesRimlsSurface(entt::registry const& reg, entt::entity colliding, entt::entity collider) {
+  return reg.all_of<CRimlsCollider>(collider) &&
+      (colliding != collider || reg.all_of<TagRimlsSelfContact>(collider));
+}
 
 /// @brief Gives a shell actor with a nodal point-cloud collider, or a soft actor, a RIMLS surface
 /// (see experimental::EnableImlsCollider).

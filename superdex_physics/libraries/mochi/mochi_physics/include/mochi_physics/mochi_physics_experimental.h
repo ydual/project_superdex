@@ -646,6 +646,14 @@ struct ImlsColliderParams {
    * actors. Parts of the surface that are apart along it collide: on shells, even those close in
    * space at rest, such as the two sides of a sheet folded at rest. Shells need not enable
    * PointCloudColliderParams::selfContact, which the IMLS surface replaces.
+   *
+   * Without it, a shell with PointCloudColliderParams::selfContact keeps the self-contact of its
+   * point cloud, while other actors collide with the IMLS surface. Use it for folds tighter than
+   * the support radius, such as cloth piling up on itself: there, the excluded neighborhood of a
+   * sample leaves a hole in the facing layer, whose rim makes the IMLS distance ill-conditioned.
+   * The point-cloud self-contacts keep no friction anchors: their friction is velocity-regularized
+   * even with ContactParams::preferElastoPlasticFriction. Differentiable scenes do not support
+   * them.
    */
   bool selfContact = false;
 
