@@ -64,10 +64,9 @@ namespace mochi {
  * surface, but for the vertices near them at rest (see ExcludeSelfNeighborhood), which every
  * evaluation of the surface for them leaves out.
  *
- * @note Limitations: self-contact is not differentiable, and a sample deeper than the
- * support radius below a one-sided surface finds no vertices and so no contact. A sample with no
- * vertex in its support at its stage-start position, which moved farther than the support radius in
- * a step, has no material point and so no contact.
+ * @note Limitations: a sample deeper than the support radius below a one-sided surface finds no
+ * vertices and so no contact. A sample with no vertex in its support at its stage-start position,
+ * which moved farther than the support radius in a step, has no material point and so no contact.
  */
 /**
  * @brief Derivatives of the stage-start data of a RIMLS contact wrt the stage-start positions of its

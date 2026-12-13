@@ -679,10 +679,9 @@ struct ImlsColliderParams {
  * ContactParams::preferElastoPlasticFriction): each contact is attached to a material point of the
  * surface, a smooth blend of the vertices near it, which keeps its friction preload across steps.
  *
- * @warning Experimental. Self-contact (see ImlsColliderParams::selfContact) is not supported in
- * differentiable scenes. A colliding point that penetrates a soft actor deeper than the support radius finds no
- * surface vertices, and so no contact. With ExperimentalEvalParams::explicitNormals, contacts with
- * the surface have no friction or damping.
+ * @warning Experimental. A colliding point that penetrates a soft actor deeper than the support
+ * radius finds no surface vertices, and so no contact. With
+ * ExperimentalEvalParams::explicitNormals, contacts with the surface have no friction or damping.
  *
  * @param[in] actor Shell actor with ColliderType::PointCloud, and with
  * PointCloudColliderParams::colliderTriangleElementType unset; or soft actor with

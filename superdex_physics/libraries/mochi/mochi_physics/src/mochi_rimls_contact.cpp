@@ -562,18 +562,22 @@ void ExpandBoundsToRimlsSurface(CRimlsCollider const& collider, CBoundingVolume&
   outBounds.localShape = ExpandShape(outBounds.localShape, collider.params.radius);
 }
 
-// Stage-start derivatives of a contact at stage-start sample position x (see RimlsStageStartJacobian),
-// by central finite differences of the stage-start surface, which scratch holds and gets back.
-// False if the surface is not defined at x.
+// Stage-start derivatives of a contact at stage-start sample position x (see
+// RimlsStageStartJacobian), by central finite differences of the stage-start surface, which scratch
+// holds and gets back. For a sample of the actor itself (self-contact), selfSample leaves out the
+// vertices around it, as every other evaluation of the surface for it does. False if the surface is
+// not defined at x.
 static bool ComputeRimlsStageStartJacobian(
     CRimlsCollider const& collider,
     rimls::RimlsMesh& scratch,
     Real3 const& x,
+    RimlsSelfSample const* selfSample,
     RimlsStageStartJacobian& out) {
   rimls::RimlsParams const& params = collider.params;
   DynamicArray<int> candidates;
   collider.hashTableStageStart.IteratePointsNearPosition(
       x, [&](int vertexIndex) { candidates.push_back(vertexIndex); });
+  collider.ExcludeSelfNeighborhood(candidates, selfSample);
   std::sort(candidates.begin(), candidates.end());
   real distance = 0_r;
   Real3 grad;
@@ -690,6 +694,15 @@ static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e)
     }
     // The samples are independent: each task moves the vertices of its own copy of the surface.
     int const numSamples = isize(samples);
+    // With self-contact, the samples of the actor itself do not see the surface around them.
+    DynamicArray<RimlsSelfSample> selfSamples;
+    DynamicArray<int> isSelfSample;
+    selfSamples.resize(numSamples);
+    isSelfSample.resize(numSamples, 0);
+    for (int i = 0; i < numSamples; ++i) {
+      isSelfSample[i] =
+          GetRimlsSelfSample(reg, contacts.colliding, e, samples[i], selfSamples[i]) ? 1 : 0;
+    }
     DynamicArray<RimlsStageStartJacobian> jacobians;
     jacobians.resize(numSamples);
     DynamicArray<int> computed;
@@ -704,8 +717,12 @@ static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e)
         [&](int begin, int end) {
           rimls::RimlsMesh scratch = collider.meshStageStart;
           for (int i = begin; i < end; ++i) {
-            computed[i] =
-                ComputeRimlsStageStartJacobian(collider, scratch, frame(samples[i]), jacobians[i])
+            computed[i] = ComputeRimlsStageStartJacobian(
+                              collider,
+                              scratch,
+                              frame(samples[i]),
+                              isSelfSample[i] != 0 ? &selfSamples[i] : nullptr,
+                              jacobians[i])
                 ? 1
                 : 0;
           }

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace mochi;
@@ -111,6 +112,20 @@ class SoftGradient : public test::DeformableGradientTest {
     rollout.numSteps = 40;
     return {target, block, rollout};
   }
+
+  // A soft C, open toward +x, without gravity, with an IMLS collider with self-contact: a back two
+  // cells long and two arms one cell thick, across a gap four cells wide, of cells of 2.5 cm, 8
+  // cells long and 2 deep. Its upper arm is swung down at theta times a velocity that grows to 2
+  // m/s at its tip, and along z at theta times slide there, onto the lower arm, which it hits after
+  // about 5 steps: the samples of each arm collide with the surface of the other, which is farther
+  // from them at rest than the exclusion distance. Returns the C and the rollout.
+  std::pair<Actor*, Rollout> SetUpSoftC(bool elastoPlastic, real slide);
+  // The gap between the free ends of the arms of the C, see its definition.
+  real SoftCGap(Actor const* c) const;
+  void CheckSoftC(bool elastoPlastic, real slide, bool directInnerSolver = false);
+  // The nodes of the free ends of the arms of the C.
+  std::vector<int> _softCUpperTip;
+  std::vector<int> _softCLowerTip;
 
   // Sets the velocities of a block at the first step to theta times a field, given per DoF.
   static Rollout InitialVelocityRollout(Actor* block, std::vector<real> field) {
@@ -231,7 +246,152 @@ class SoftGradient : public test::DeformableGradientTest {
   }
 };
 
+std::pair<Actor*, Rollout> SoftGradient::SetUpSoftC(bool elastoPlastic, real slide) {
+  _scene->SetGravity(Real3{});
+  // Direct linear solves, see ShellGradient::SetUpFoldedStrip.
+  auto solverParams = _scene->GetSolverParams();
+  solverParams.linearSolver.solverType = LinearSolverType::LDLT;
+  solverParams.linearSolver.preconditionerType = PreconditionerType::None;
+  _scene->SetSolverParams(solverParams, test::ExpectOK{});
+  real constexpr kCell = 0.025_r;
+  real constexpr kBack = 2_r * kCell;
+  real constexpr kArm = kCell;
+  real constexpr kGap = 4_r * kCell;
+  real constexpr kLength = 8_r * kCell;
+  auto&& [cubeCoordinates, cubeConnectivity] =
+      UniformCubeTetMeshData(Int3{8, 6, 2}, Real3{kLength, 2_r * kArm + kGap, 2_r * kCell});
+  // The tetrahedra of the cells outside the gap, and the nodes they use, renumbered.
+  std::vector<int> nodeOf(cubeCoordinates.size(), -1);
+  std::vector<Real3> coordinates;
+  std::vector<Int4> connectivity;
+  for (Int4 const& tet : cubeConnectivity) {
+    Real3 center = {};
+    for (int k = 0; k < 4; ++k) {
+      center += 0.25_r * cubeCoordinates[static_cast<size_t>(tet[k])];
+    }
+    if (center[0] > kBack && center[1] > kArm && center[1] < kArm + kGap) {
+      continue;
+    }
+    Int4 renumbered;
+    for (int k = 0; k < 4; ++k) {
+      int& node = nodeOf[static_cast<size_t>(tet[k])];
+      if (node < 0) {
+        node = isize(coordinates);
+        coordinates.push_back(cubeCoordinates[static_cast<size_t>(tet[k])]);
+      }
+      renumbered[k] = node;
+    }
+    connectivity.push_back(renumbered);
+  }
+  SoftActorParams params;
+  params.name = "C";
+  params.shape = _mochiContext->CreateTetMeshShape(
+      Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), test::ExpectOK{});
+  params.material.density = 1000_r;
+  params.material.type = SoftMaterialType::NeoHookean;
+  params.material.neoHookean.youngsModulus = 3e4_r;
+  params.material.neoHookean.poissonRatio = 0.3_r;
+  params.contact.penaltyCoefficient = 1e8_r;
+  params.contact.coulombFrictionCoefficient = 0.5_r;
+  params.contact.preferElastoPlasticFriction = elastoPlastic;
+  params.contact.preslidingDisplacement = 5e-3_r;
+  ExperimentalSoftActorParams experimentalParams;
+  experimentalParams.colliderType = ColliderType::Sdf;
+  Actor* c = CreateSoftActor(_scene, params, experimentalParams, test::ExpectOK{});
+  EnableImlsCollider(
+      c,
+      ImlsColliderParams{
+          .radius = 2_r * kCell, .selfContact = true, .selfContactExclusionRadius = 3_r * kCell},
+      test::ExpectOK{});
+  c->RegisterQueryAndCompute(QueryType::NodePositions, test::ExpectOK{});
+  RecenteringParams recentering = c->GetRecenteringParams();
+  recentering.useRecentering = false;
+  c->SetRecenteringParams(recentering, test::ExpectOK{});
+  MakeDifferentiable();
+  auto backpropParams = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  backpropParams.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, backpropParams, test::ExpectOK{});
+
+  std::vector<real> field(3 * coordinates.size(), 0_r);
+  _softCUpperTip.clear();
+  _softCLowerTip.clear();
+  for (int n = 0; n < isize(coordinates); ++n) {
+    Real3 const& x = coordinates[static_cast<size_t>(n)];
+    if (x[1] >= kArm + kGap - 1e-6_r && x[0] > kBack) {
+      real const share = (x[0] - kBack) / (kLength - kBack);
+      field[static_cast<size_t>(3 * n + 1)] = -2_r * share;
+      field[static_cast<size_t>(3 * n + 2)] = 2_r * slide * share;
+    }
+    if (x[0] > kLength - kCell - 1e-6_r) {
+      if (x[1] < 1e-6_r + kArm && x[1] > kArm - 1e-6_r) {
+        _softCLowerTip.push_back(n);
+      } else if (x[1] < kArm + kGap + 1e-6_r && x[1] > kArm + kGap - 1e-6_r) {
+        _softCUpperTip.push_back(n);
+      }
+    }
+  }
+  auto rollout = InitialVelocityRollout(c, field);
+  rollout.numSteps = 30;
+  return {c, rollout};
+}
+
+// The mean height of the bottom of the free end of the upper arm above the top of that of the lower
+// one: 10 cm at rest.
+real SoftGradient::SoftCGap(Actor const* c) const {
+  auto const positions = c->GetNodePositionsLocal(test::ExpectOK{});
+  auto meanHeight = [&](std::vector<int> const& nodes) {
+    real sum = 0_r;
+    for (int const n : nodes) {
+      sum += positions[3 * n + 1];
+    }
+    return sum / static_cast<real>(nodes.size());
+  };
+  return meanHeight(_softCUpperTip) - meanHeight(_softCLowerTip);
+}
+
+// Checks the gradients of the rollout of SetUpSoftC at theta = 1, at two finite-difference steps.
+// They agree with the gradient to about 1e-7 at steps from 3e-6 to 1e-4.
+void SoftGradient::CheckSoftC(bool elastoPlastic, real slide, bool directInnerSolver) {
+  auto const [c, rollout] = SetUpSoftC(elastoPlastic, slide);
+  auto backpropParams = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  backpropParams.useDirectInnerSolver = directInnerSolver;
+  SetBackPropagationSolverParams(_scene, backpropParams, test::ExpectOK{});
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  // The upper arm comes within 1 cm of the lower one, and bounces off it: without self-contact, it
+  // passes 7 cm through it.
+  real minGap = SoftCGap(c);
+  for (int i = 0; i < rollout.numSteps; ++i) {
+    rollout.apply(1_r, i);
+    _scene->Step(kDt);
+    minGap = std::min(minGap, SoftCGap(c));
+  }
+  EXPECT_GT(minGap, 5e-3_r);
+  EXPECT_LT(minGap, 1e-2_r);
+  _scene->RestoreState(start, /*releaseImmediately*/ false, test::ExpectOK{});
+  ExpectMatch(Run(c, rollout, {1_r}, 3e-5_r), 2e-4_r);
+  _scene->RestoreState(start, /*releaseImmediately*/ true, test::ExpectOK{});
+  ExpectMatch(Run(c, rollout, {1_r}, 1e-5_r), 2e-4_r);
+}
+
 } // namespace
+
+// The upper arm of a soft C swung onto its lower arm, with velocity-regularized friction or
+// elasto-plastic friction, straight down and sliding along z.
+TEST_F(SoftGradient, SoftCHitsItself) {
+  CheckSoftC(/*elastoPlastic*/ false, /*slide*/ 0_r);
+}
+
+TEST_F(SoftGradient, SoftCSlidesOnItself) {
+  CheckSoftC(/*elastoPlastic*/ false, /*slide*/ 0.1_r);
+}
+
+TEST_F(SoftGradient, ElastoPlasticSoftCHitsItself) {
+  CheckSoftC(/*elastoPlastic*/ true, /*slide*/ 0_r);
+}
+
+TEST_F(SoftGradient, ElastoPlasticSoftCSlidesOnItself) {
+  CheckSoftC(/*elastoPlastic*/ true, /*slide*/ 0.1_r);
+}
 
 // A block thrown with a spinning velocity field scaled by theta, under gravity.
 TEST_F(SoftGradient, InitialVelocity) {
@@ -497,6 +657,12 @@ class SoftGradientWithWorkerThreads : public SoftGradient {
     _numWorkerThreads = 4;
   }
 };
+
+// The elasto-plastic sliding of ElastoPlasticSoftCSlidesOnItself, with worker threads, which
+// compute the stage-start Jacobians of the self-contacts in parallel, and the direct inner solver.
+TEST_F(SoftGradientWithWorkerThreads, ElastoPlasticSoftCSlidesOnItself) {
+  CheckSoftC(/*elastoPlastic*/ true, /*slide*/ 0.1_r, /*directInnerSolver*/ true);
+}
 
 // The glancing blow of GlancingBlowBetweenImlsSurfaces, with velocity friction, with worker threads,
 // which share the stage-start Jacobians of the contacts frozen for the back propagation.

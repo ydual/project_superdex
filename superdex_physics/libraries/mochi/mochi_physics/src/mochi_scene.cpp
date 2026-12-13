@@ -1592,13 +1592,6 @@ void SceneImpl::BackPropagate(Error& error) {
         "supported on IMLS colliders, static colliders and rigid bodies, without contact skin. Set "
         "ContactParams::preferElastoPlasticFriction = false on the actor.");
     MOCHI_ERROR_RETURN(error);
-    auto const* rimls = _registry.try_get<CRimlsCollider const>(e);
-    MOCHI_ERROR_IF(
-        rimls && rimls->selfExclusionRadius > 0_r,
-        error,
-        "Back-propagation through IMLS self-contact is not supported. Set "
-        "ImlsColliderParams::selfContact = false.");
-    MOCHI_ERROR_RETURN(error);
     MOCHI_ERROR_IF(
         !isDeformable && UsesRimlsFrictionAnchors(_registry, e),
         error,

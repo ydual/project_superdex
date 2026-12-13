@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <utility>
 #include <vector>
 
@@ -71,6 +72,14 @@ class ShellGradient : public test::DeformableGradientTest {
   // A push on a few DoFs for the first steps: one force value per DoF at theta = 1, in world frame.
   // With elastoPlastic, the sheets use elasto-plastic friction, with each other and with the plane.
   std::pair<Actor*, Rollout> SetUpPushOnImlsSheet(bool elastoPlastic = false);
+
+  // A strip folded onto itself, with self-contact, see its definition.
+  std::pair<Actor*, Rollout> SetUpFoldedStrip(bool elastoPlastic, real slide);
+  real FoldedStripGap(Actor const* strip) const;
+  void CheckFoldedStrip(bool elastoPlastic, real slide);
+  // The nodes of the flat parts of the halves of the folded strip.
+  std::vector<int> _foldedStripUpper;
+  std::vector<int> _foldedStripLower;
 
   // Checks the gradients of a sheet on a moving rigid plate, see its definition.
   void CheckFrictionOnMovingRigidPlate(bool elastoPlastic);
@@ -423,22 +432,156 @@ TEST_F(ShellGradient, VelocityFrictionOnMovingRigidPlate) {
   CheckFrictionOnMovingRigidPlate(/*elastoPlastic*/ false);
 }
 
-// Back-propagation through IMLS self-contact is not supported.
-TEST_F(ShellGradient, RejectsImlsSelfContact) {
-  real constexpr kEdge = kSize / kCells;
-  Actor* sheet = CreateSheet(1_r);
+// A strip of shell along x, flat at rest, folded in two over a half-circle bend at x = 0, its upper
+// half above its lower half, without gravity, with an IMLS collider with self-contact. Its upper
+// half is thrown down at theta times 0.5 m/s, and along z at theta times slide, onto the lower
+// half, which it hits after about 8 steps and pushes away: the samples of each half collide with
+// the surface of the other, which is far from them along the strip. Returns the strip and the
+// rollout.
+std::pair<Actor*, Rollout> ShellGradient::SetUpFoldedStrip(bool elastoPlastic, real slide) {
+  _scene->SetGravity(Real3{});
+  // Direct linear solves: the finite differences need steps below 1e-4, over which the
+  // elasto-plastic friction of the hit is not linear, and the iterative solves scatter them by
+  // about 1e-3 there.
+  auto solverParams = _scene->GetSolverParams();
+  solverParams.linearSolver.solverType = LinearSolverType::LDLT;
+  solverParams.linearSolver.preconditionerType = PreconditionerType::None;
+  _scene->SetSolverParams(solverParams, test::ExpectOK{});
+  int constexpr kCellsX = 16;
+  real constexpr kLength = 0.4_r;
+  real constexpr kEdge = kLength / kCellsX;
+  real constexpr kBendRadius = 0.03_r;
+  real constexpr kBendLength = std::numbers::pi_v<real> * kBendRadius;
+  auto&& [coordinates, connectivity] =
+      UniformSquareTriangularMeshData(Int2{kCellsX, 2}, Real2{kLength, 2 * kEdge}, /*axis*/ 1);
+  // Axis 1 puts the first dimension along z: along x, in the plane y = 0.
+  for (Real3& x : coordinates) {
+    x = Real3{x[2], 0_r, x[0]};
+  }
+  ShellActorParams params;
+  params.name = "Strip";
+  params.shape = _mochiContext->CreateTriMeshShape(
+      Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), test::ExpectOK{});
+  params.material =
+      ShellMaterialParamsFrom3dIsotropic(1e5_r, 0.3_r, 500_r, 2e-3_r, test::ExpectOK{});
+  params.contact.penaltyCoefficient = 1e7_r;
+  params.contact.coulombFrictionCoefficient = 0.5_r;
+  params.contact.preferElastoPlasticFriction = elastoPlastic;
+  params.contact.preslidingDisplacement = 5e-3_r;
+  params.pointCloudCollider.radius = 0.5_r * kEdge;
+  params.pointCloudCollider.selfContact = false;
+  Actor* strip = CreateShellActor(_scene, params, test::ExpectOK{});
+  strip->RegisterQueryAndCompute(QueryType::NodePositions, test::ExpectOK{});
+  RecenteringParams recentering = strip->GetRecenteringParams();
+  recentering.useRecentering = false;
+  strip->SetRecenteringParams(recentering, test::ExpectOK{});
   EnableImlsCollider(
-      sheet, ImlsColliderParams{.radius = 2.5_r * kEdge, .selfContact = true}, test::ExpectOK{});
+      strip, ImlsColliderParams{.radius = 2.5_r * kEdge, .selfContact = true}, test::ExpectOK{});
   MakeDifferentiable();
-  StateHandle const pre = _scene->CaptureState(test::ExpectOK{});
-  _scene->Step(kDt);
-  StateHandle const post = _scene->CaptureState(test::ExpectOK{});
-  PrepareBackPropagate(_scene, post, pre, test::ExpectOK{});
-  Error error;
-  BackPropagate(_scene, error);
-  EXPECT_FALSE(error.IsOK());
-  _scene->ReleaseState(pre);
-  _scene->ReleaseState(post);
+  auto backpropParams = GetBackPropagationSolverParams(_scene, test::ExpectOK{});
+  backpropParams.verbosity = VerbosityLevel::Silent;
+  SetBackPropagationSolverParams(_scene, backpropParams, test::ExpectOK{});
+
+  // The fold, and the velocity field of the upper half, which fades in over the bend.
+  std::vector<real> positions;
+  std::vector<real> field;
+  _foldedStripUpper.clear();
+  _foldedStripLower.clear();
+  for (Real3 const& x : coordinates) {
+    real const s = x[0];
+    Real3 folded = {s, 0_r, x[2]};
+    real share = 0_r;
+    if (s > 0_r && s < kBendLength) {
+      real const angle = s / kBendRadius;
+      folded = {kBendRadius * std::sin(angle), kBendRadius * (1_r - std::cos(angle)), x[2]};
+      share = s / kBendLength;
+    } else if (s >= kBendLength) {
+      folded = {-(s - kBendLength), 2_r * kBendRadius, x[2]};
+      share = 1_r;
+    }
+    int const node = static_cast<int>(positions.size() / 3);
+    if (s < -0.05_r) {
+      _foldedStripLower.push_back(node);
+    } else if (s > kBendLength + 0.05_r) {
+      _foldedStripUpper.push_back(node);
+    }
+    positions.insert(positions.end(), {folded[0], folded[1], folded[2]});
+    field.insert(field.end(), {0_r, -0.5_r * share, slide * share});
+  }
+  strip->SetNodePositionsLocal(positions, test::ExpectOK{});
+  // The rollout sets the velocities of the step it starts from.
+  Rollout rollout;
+  rollout.numSteps = 30;
+  rollout.apply = [=](real theta, int step) {
+    if (step == 0) {
+      std::vector<real> velocities(field);
+      for (real& v : velocities) {
+        v *= theta;
+      }
+      strip->SetNodeVelocitiesLocal(velocities, test::ExpectOK{});
+    }
+  };
+  rollout.backward = [=](int step) {
+    if (step != 0) {
+      return 0_r;
+    }
+    std::vector<real> grad(field.size());
+    SetNodeVelocitiesLocalBackward(strip, grad, test::ExpectOK{});
+    real dot = 0_r;
+    for (size_t i = 0; i < field.size(); ++i) {
+      dot += grad[i] * field[i];
+    }
+    return dot;
+  };
+  return {strip, rollout};
+}
+
+// The gap between the flat parts of the halves of a folded strip (see SetUpFoldedStrip), the mean
+// height of the upper one above the lower one. It starts at 6 cm, and the upper half thrown at 0.5
+// m/s comes within 2 mm of the lower one before bouncing off it.
+real ShellGradient::FoldedStripGap(Actor const* strip) const {
+  auto const positions = strip->GetNodePositionsLocal(test::ExpectOK{});
+  auto meanHeight = [&](std::vector<int> const& nodes) {
+    real sum = 0_r;
+    for (int const n : nodes) {
+      sum += positions[3 * n + 1];
+    }
+    return sum / static_cast<real>(nodes.size());
+  };
+  return meanHeight(_foldedStripUpper) - meanHeight(_foldedStripLower);
+}
+
+// Checks the gradients of the rollout of SetUpFoldedStrip at theta = 1, at two finite-difference
+// steps. They agree with the gradient to about 1e-6 at steps from 3e-6 to 3e-5; at 1e-4, the
+// elasto-plastic hit is not linear, and they differ by 1e-3.
+void ShellGradient::CheckFoldedStrip(bool elastoPlastic, real slide) {
+  auto const [strip, rollout] = SetUpFoldedStrip(elastoPlastic, slide);
+  // Each run starts from the fold: the first one leaves the scene at the end of its rollout.
+  StateHandle const start = _scene->CaptureState(test::ExpectOK{});
+  ExpectMatch(Run(strip, rollout, {1_r}, 3e-5_r), 2e-4_r);
+  EXPECT_GT(FoldedStripGap(strip), 1e-3_r);
+  _scene->RestoreState(start, /*releaseImmediately*/ true, test::ExpectOK{});
+  ExpectMatch(Run(strip, rollout, {1_r}, 1e-5_r), 2e-4_r);
+}
+
+// The upper half of a folded strip thrown onto its lower half, with velocity-regularized friction:
+// straight down, and sliding along z.
+TEST_F(ShellGradient, FoldedStripHitsItself) {
+  CheckFoldedStrip(/*elastoPlastic*/ false, /*slide*/ 0_r);
+}
+
+TEST_F(ShellGradient, FoldedStripSlidesOnItself) {
+  CheckFoldedStrip(/*elastoPlastic*/ false, /*slide*/ 0.1_r);
+}
+
+// As above, with elasto-plastic friction: the anchors of each half are on the IMLS surface of the
+// other.
+TEST_F(ShellGradient, ElastoPlasticFoldedStripHitsItself) {
+  CheckFoldedStrip(/*elastoPlastic*/ true, /*slide*/ 0_r);
+}
+
+TEST_F(ShellGradient, ElastoPlasticFoldedStripSlidesOnItself) {
+  CheckFoldedStrip(/*elastoPlastic*/ true, /*slide*/ 0.1_r);
 }
 
 // Recentering moves the local frame by the displacement of a pivot node, which back-propagation
