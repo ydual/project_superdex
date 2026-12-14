@@ -243,7 +243,7 @@ TEST_F(BunnyOnBunny, Run) {
     for (int j = 0; j < 3; ++j)
       for (int k = 0; k < 3; ++k) g[j] += 2 * J[k][j] * r[k];
     double const gn = std::sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
-    printf("ITER %d v %.6f %.6f %.6f c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs notConv %d\n",
+    printf("ITER %d v %.17g %.17g %.17g c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs notConv %d\n",
            it, v[0], v[1], v[2], c[0], c[1], c[2], L, std::sqrt(L), gn, fwd, bwd, nc);
     printf("J %.5e %.5e %.5e | %.5e %.5e %.5e | %.5e %.5e %.5e\n", J[0][0], J[0][1], J[0][2], J[1][0], J[1][1],
            J[1][2], J[2][0], J[2][1], J[2][2]);

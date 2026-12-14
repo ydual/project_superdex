@@ -277,7 +277,7 @@ TEST_F(BunnyPool, Run) {
   auto tStart = std::chrono::steady_clock::now();
   double totalFwd = fwd, totalBwd = bwd;
   for (int it = 0;; ++it) {
-    printf("ITER %d v %.6f %.6f %.6f c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs newton %d sims %d\n",
+    printf("ITER %d v %.17g %.17g %.17g c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs newton %d sims %d\n",
            it, v[0], v[1], v[2], c[0], c[1], c[2], L, std::sqrt(L), std::sqrt(Dot(g, g)), fwd, bwd, _newton, sims);
     fflush(stdout);
     if (it == maxIters || std::sqrt(L) < Env("TOL", 1e-4)) break;
@@ -383,7 +383,7 @@ TEST_F(BunnyPool, RunLM) {
     V3 g{};
     for (int j = 0; j < 3; ++j)
       for (int k = 0; k < 3; ++k) g[j] += J[k][j] * r[k];
-    printf("ITER %d v %.6f %.6f %.6f c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs newton %d sims %d\n",
+    printf("ITER %d v %.17g %.17g %.17g c %.6f %.6f %.6f loss %.6e dist %.3e m grad %.4e fwd %.1fs bwd %.1fs newton %d sims %d\n",
            it, v[0], v[1], v[2], c[0], c[1], c[2], L, std::sqrt(L), 2 * std::sqrt(Dot(g, g)), fwd, bwd, _newton, sims);
     fflush(stdout);
     if (it == maxIters || std::sqrt(L) < Env("TOL", 1e-4)) break;

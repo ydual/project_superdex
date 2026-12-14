@@ -256,10 +256,12 @@ problem has more than one exact solution.
   - With steps ≤ 0.3 m/s from the same start, it stops at 1.54 mm, where the distance has
     millimetre-scale bumps along the line to the hidden throw.
   - From (1.4, 0, −0.4) m/s it converges (`pool_soft_anchor_lm`).
-- **Repeat simulations with anchor friction differ slightly.** The same throw gives 1.86 mm when
-  simulated first in a process and 1.54 mm inside the optimizer, after other simulations. Some
-  state survives `RestoreState` with anchor friction; the cause has not been identified yet. Runs
-  of the same command are bit-identical.
+- **The soft pool shot with anchor friction jumps under tiny changes of the throw.** Near
+  (1.781137, 0, −0.228390) m/s, changing the throw by 0.5 µm/s moves where B stops by 0.33 mm
+  (1.863 mm or 1.535 mm from the target). Re-simulating a throw from a log therefore needs all its
+  digits; the `ITER` lines print them (`%.17g`). Simulations do not depend on what ran before them
+  in the same process: running a throw fresh, after another throw, or after a backward pass gives
+  bit-identical states at every step, with or without anchor friction.
 - **Bunny-on-bunny gradients at the initial guess** do not match central differences in two of
   three columns at 40 mm with anchor friction (see above). They match at the end of the run.
 - **Timings** depend on the machine and on the thread count, and so do the last digits of an
