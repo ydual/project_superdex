@@ -684,6 +684,13 @@ struct ContactEvalConfig {
   // Coulomb limit without slip. A new contact has its anchor at the stage-start position (zero
   // offset). Requires the anchor offsets of every contact.
   bool elastoPlasticFriction = false;
+
+  // With elasto-plastic friction, the advanced anchor offsets keep only their tangential part, in
+  // the friction plane of the stage (see AdvanceAnchorOffsets). For colliders whose contact
+  // positions are relative to a material point of a deformable surface, in axes that do not turn
+  // with the surface (see TagDeformableFrictionAnchors): there a normal part kept while sticking
+  // would leak into the slip as the surface turns.
+  bool tangentialAnchorOffsets = false;
 };
 
 // Whether the contact has dissipative terms: Coulomb or viscous friction, or normal viscous
@@ -2005,27 +2012,34 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorDisplacement(
 // presliding displacement, measured by its tangential part as in the collision response: w is
 // scaled so that its tangential part, projected with the friction normal n, is clamped to the
 // presliding displacement.
+// With tangentialOnly, the tangential part u of w is scaled instead (see
+// ContactEvalConfig::tangentialAnchorOffsets).
 template <int kBatchSize>
 MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturn(
     BatchReal3<kBatchSize> const& displacement,
     BatchReal3<kBatchSize> const& normal,
-    BatchReal<kBatchSize> const& preslidingDisplacement) {
+    BatchReal<kBatchSize> const& preslidingDisplacement,
+    bool tangentialOnly) {
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
   V3 const slipT = ProjectToTangentPlane<kBatchSize>(displacement, normal);
   V const scale = preslidingDisplacement / Max(Norm(slipT), preslidingDisplacement);
-  return scale * displacement;
+  return scale * (tangentialOnly ? slipT : displacement);
 }
 
 // Vector-Jacobian product of ComputeBatchAnchorRadialReturn: (dR/dw)^T adjoint, and in
 // outNormalAdjoint (dR/dn)^T adjoint, that in the unit friction normal n (see
 // ComputeBatchAnchorOffsetsVjp).
+// With tangentialOnly, R(w) = s(u) u with u = P w = w - (w . n) n: the adjoint of u is
+// uBar = s (zBar - [slip] ((u . zBar) / |u|^2) u), that of w is P uBar, and that of n is
+// -(n . uBar) w - (w . n) uBar, nonzero while sticking too.
 template <int kBatchSize>
 MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
     BatchReal3<kBatchSize> const& adjoint,
     BatchReal3<kBatchSize> const& displacement,
     BatchReal3<kBatchSize> const& normal,
     BatchReal<kBatchSize> const& preslidingDisplacement,
+    bool tangentialOnly,
     BatchReal3<kBatchSize>& outNormalAdjoint) {
   using V = BatchReal<kBatchSize>;
   using V3 = BatchReal3<kBatchSize>;
@@ -2033,6 +2047,13 @@ MOCHI_FORCE_INLINE BatchReal3<kBatchSize> ComputeBatchAnchorRadialReturnVjp(
   V const slipTNorm = Norm(slipT);
   V const invClampedSlipTNorm = V{1_r} / Max(slipTNorm, preslidingDisplacement);
   V const scale = preslidingDisplacement * invClampedSlipTNorm;
+  if (tangentialOnly) {
+    V radialT = Dot(slipT, adjoint) * (invClampedSlipTNorm * invClampedSlipTNorm);
+    radialT &= slipTNorm > preslidingDisplacement;
+    V3 const uBar = scale * (adjoint - radialT * slipT);
+    outNormalAdjoint = -(Dot(normal, uBar) * displacement) - Dot(displacement, normal) * uBar;
+    return ProjectToTangentPlane<kBatchSize>(uBar, normal);
+  }
   // Derivative of the scale on the slip branch, (w . adjoint) / |u|^2 u, zero while sticking.
   V radial = Dot(displacement, adjoint) * (invClampedSlipTNorm * invClampedSlipTNorm);
   radial &= slipTNorm > preslidingDisplacement;
@@ -2115,7 +2136,7 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsets(
       isSdfGradUnitary,
       isNormalCollidingUnitary);
   V3 newOffset = ComputeBatchAnchorRadialReturn<kBatchSize>(
-      displacement, normal, V{params.preslidingDisplacement});
+      displacement, normal, V{params.preslidingDisplacement}, config.tangentialAnchorOffsets);
   for (int k = 0; k < 3; ++k) {
     newOffset[k] &= keep;
   }
@@ -2145,7 +2166,9 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsets(
  * with explicit normals), outSdfGradAdjoint receives the adjoint of g, (dR/dg)^T zBar, which the
  * caller maps to the state that g depends on: zero on a plane, but not on a curved surface that
  * moves, such as a RIMLS surface. It is zero for contacts that stick, lose their anchor, or use the
- * normal of the colliding body. The inputs are those of @ref ComputeBatchAnchorOffsets.
+ * normal of the colliding body. With ContactEvalConfig::tangentialAnchorOffsets, R(w) = u min(1,
+ * delta / |u|): wBar is P of the adjoint of u, which is zBar while sticking, and R depends on n on
+ * both branches. The inputs are those of @ref ComputeBatchAnchorOffsets.
  *
  * @param[in,out] inOutAdjoint zBar on input, wBar on output.
  * @param[out] outSdfGradAdjoint Optional (empty to skip): adjoint of the SDF gradient g.
@@ -2203,7 +2226,8 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
   LoadTransposed<kBatchSize>(&inOutAdjoint[0][0], zBar);
   V3 nBar MOCHI_NO_INIT;
   V3 wBar = ComputeBatchAnchorRadialReturnVjp<kBatchSize>(
-      zBar, displacement, normal, V{params.preslidingDisplacement}, nBar);
+      zBar, displacement, normal, V{params.preslidingDisplacement}, config.tangentialAnchorOffsets,
+      nBar);
   for (int k = 0; k < 3; ++k) {
     wBar[k] &= keep;
   }
@@ -2242,7 +2266,11 @@ MOCHI_FORCE_INLINE void ComputeBatchAnchorOffsetsVjp(
  * the new offset is w scaled by the radial return of u onto the presliding displacement. u is
  * projected with the friction normal of the stage. Sticking keeps the whole of w, so that a
  * sticking anchor stays at its material point, whatever the normal; sliding also scales its normal
- * component, so that it does not accumulate. Contacts without Coulomb friction, or without normal
+ * component, so that it does not accumulate. That holds where the contact positions are in axes
+ * that turn with the collider, as those of rigid bodies. With
+ * @ref ContactEvalConfig::tangentialAnchorOffsets, for positions relative to a material point of a
+ * deformable surface, the new offset is u, or u scaled by the radial return: a normal part kept in
+ * axes that do not turn with the surface would leak into the slip as the surface turns. Contacts without Coulomb friction, or without normal
  * force at the end of the stage (beyond the penalty threshold, or masked by the alignment of their
  * normals, see @ref ContactParams::maxAlignmentNormals), lose their anchor (zero offset). The
  * others keep it, even at zero offset (see @ref ContactDetectionResult::keepsAnchor).

@@ -4445,6 +4445,10 @@ ContactEvalConfig mochi::MakeContactEvalConfigForCollider(
     ContactParams const& pairParams) {
   config.elastoPlasticFriction = config.elastoPlasticFriction &&
       HasFrictionAnchors(reg, colliding, collider) && pairParams.preferElastoPlasticFriction;
+  // Contact positions relative to a material point of a deformable surface are in axes that do not
+  // turn with it: their anchor offsets keep only their tangential part.
+  config.tangentialAnchorOffsets =
+      config.elastoPlasticFriction && reg.all_of<TagDeformableFrictionAnchors>(collider);
   return config;
 }
 
