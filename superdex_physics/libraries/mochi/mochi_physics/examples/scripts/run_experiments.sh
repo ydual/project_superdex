@@ -44,8 +44,11 @@ pool_soft_lbfgs|pool|BunnyPool.Run|E=2e4 FIXVY=1 MAXSTEP=0.5 DIRECT=1 ITERS=15 T
 pool_soft_lbfgs_imls75|pool|BunnyPool.Run|E=2e4 IMLSR=0.075 FIXVY=1 MAXSTEP=0.5 DIRECT=1 ITERS=15 TRUTH=1.8,0,-0.2 V0=1.0,0,0.2
 pool_soft_anchor_fd|pool|BunnyPool.Run|EP=1 E=2e4 DIRECT=1 FD=1 FD_ONLY=1 TRUTH=1.8,0,-0.2 V0=1.0,0,0.2
 pool_soft_anchor_lm|pool|BunnyPool.RunLM|EP=1 E=2e4 FIXVY=1 TRUST=0.3 DIRECT=1 ITERS=15 TRUTH=1.8,0,-0.2 V0=1.4,0,-0.4
+pool_teaser_lm|pool|BunnyPool.RunLM|SAME_FACING=1 EP=1 E=2e4 FIXVY=1 TRUST=0.3 DIRECT=1 ITERS=15 TRUTH=1.8,0,-0.2 V0=1.4,0,-0.4
+pool_teaser|pool|BunnyPool.Forward|SAME_FACING=1 EP=1 E=2e4 REC_EVERY=1 V0=1.8,0,-0.2
 bob_velocity_r25_lm|bunny_on_bunny|BunnyOnBunny.Run|THREADS=0 LM=1 IMLSR=0.025 FD=1
 bob_anchor_r40_lm|bunny_on_bunny|BunnyOnBunny.Run|THREADS=0 EP=1 LM=1 IMLSR=0.04 REG=3e-4 REGDECAY=0.4 ITERS=15 FD=1
+bob_forward|bunny_on_bunny|BunnyOnBunny.Forward|THREADS=0 IMLSR=0.025
 EOF
 }
 

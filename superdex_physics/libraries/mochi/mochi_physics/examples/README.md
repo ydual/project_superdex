@@ -18,7 +18,7 @@ case, selected with `--gtest_filter`, and its parameters are environment variabl
 | --- | --- |
 | `src/deformable_contact_examples.cpp` | `DeformableContact.{Drape,Trampoline,Cup,Stack,SoftC,Ribbon}` |
 | `src/bunny_pool.cpp` | `BunnyPool.{Run,RunLM,Forward}`: L-BFGS, Levenberg-Marquardt, one forward run |
-| `src/bunny_on_bunny.cpp` | `BunnyOnBunny.{Run,Probe}` |
+| `src/bunny_on_bunny.cpp` | `BunnyOnBunny.{Run,Probe,Forward}` |
 | `src/replay_recorder.h` | frame recorder of the contact scenes (`REC_DIR`) |
 | `bunny_mesh/` | `prepare_bunny.sh`: builds the two bunny tet meshes from the Stanford scan |
 | `scripts/run_experiments.sh` | runs every experiment below with its published settings |
@@ -155,8 +155,9 @@ above the lower arm's upper face, measured at the nodes. It dips to −0.28 mm i
 
 ## Bunny pool (DiffIPC "Throw Bunny")
 
-Two bunnies (`data/pool/tet.txt`) sit 1 cm apart on a table; B is turned to face A. Shared
-settings:
+Two bunnies (`data/pool/tet.txt`) sit 1 cm apart on a table. B is turned by 180°, so the bunnies
+sit back to back, unless `SAME_FACING=1` leaves it unturned as in the DiffIPC teaser (both face −x,
+so A's tail hits B's face). Shared settings:
 
 - **Material:** Neo-Hookean, E 100 kPa (stiff) or 20 kPa (soft, `E=2e4`), ν 0.3, 1000 kg/m³.
 - **Contact:** IMLS colliders of radius 50 mm (`IMLSR`), penalty 1e9.
@@ -192,6 +193,7 @@ Optimizer settings:
 | `pool_soft_lbfgs_imls75` | the same at IMLS radius 75 mm | stalls at **15.2 mm** from iteration 11; 39 simulations, 41 min | 170c70f9 |
 | `pool_soft_anchor_fd` | soft, anchor friction, FD check | within 0.35% (1e-4) and 0.28% (1e-5) | 24bbe383 |
 | `pool_soft_anchor_lm` | soft, anchor friction, horizontal, LM, steps ≤ 0.3 m/s, start (1.4, 0, −0.4) | **0.023 mm** after 8, at (1.800, 0, −0.200) m/s; 21 simulations | 24bbe383 |
+| `pool_teaser_lm` | the soft anchor-friction LM run with `SAME_FACING=1` (the teaser's layout) | **0.0001 mm** after 5, at (1.8000003, 0, −0.1999999) m/s; B moves 30 cm (10 cm at the start) | 5a2ebcc0 with `SAME_FACING` |
 
 Timings are 8 worker threads on an Apple M5 Max. The DiffIPC paper reports 9 L-BFGS iterations and
 602 s in all for this example.
@@ -205,6 +207,11 @@ Re-run on 24bbe383 (same machine, 8 threads):
   385 s.
 
 The other pool rows were not re-run for this folder.
+
+`pool_teaser` records the forward run of the teaser layout at the hidden throw (`BunnyPool.Forward`,
+`SAME_FACING=1`, every step). B's center ends at (0.373849, 0.054899, 0.028127) m, which is
+`pool_teaser_lm`'s target. Its forward run takes about 16 s with 8 threads on a 48-core Linux
+workstation (Threadripper 7960X), and `pool_teaser_lm` 5.5 min (11 simulations).
 
 ## Bunny on bunny
 
@@ -234,6 +241,12 @@ anchor run's throws match the earlier run's to 1e-6 m/s through iteration 9, the
 second result. In both anchor runs, at the initial guess, the Jacobian's v_x and v_y columns are 80–160% off central
 differences; its v_z column matches within 0.003%. The velocity-friction run matches at its
 initial guess too (within 0.015%).
+
+`BunnyOnBunny.Forward` (`bob_forward`) is one recorded forward run of the hidden launch, for
+rendering. A starts `APPROACH` seconds (default 0.4) back along its launch, about 33 cm, so it hits B
+exactly as in `Run`, and the run lasts `APPROACH` + `POST` (default 0.5) seconds. With IMLS 25 mm it
+takes 22 s, every step converges, and from the original start on both bunnies match a run with
+`APPROACH=0` to the 0.01 mm of the recording.
 
 The launch found at 40 mm is not the hidden one. Both put B's centroid on the target, so the
 problem has more than one exact solution.

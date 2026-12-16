@@ -26,6 +26,9 @@
 //                      (FD_ONLY=1 stops after that check).
 //   BunnyPool.RunLM    Levenberg-Marquardt with gain-ratio damping, Jacobian from 3 backward passes.
 //   BunnyPool.Forward  One recorded forward run at V0.
+//
+// By default B is turned by 180 degrees, so the bunnies sit back to back. SAME_FACING=1 leaves B
+// unturned, as in the DiffIPC teaser: both face -x and A's tail hits B's face.
 
 #include "mochi_differentiable_deformable_test_utils.h"
 #include "mochi_differentiable_friction_anchor_test_utils.h"
@@ -113,8 +116,15 @@ class BunnyPool : public test::DeformableGradientTest {
     TransformRT wa = TransformRT::Identity();
     wa.SetTranslation(Real3{-maxX - gap / 2, 1e-3_r, 0_r});
     TransformRT wb = TransformRT::Identity();
-    wb.SetRotation(Quaternion::FromAxisAngle(Real3{0_r, 1_r, 0_r}, kPI));
-    wb.SetTranslation(Real3{maxX + gap / 2, 1e-3_r, 0_r});
+    if (std::getenv("SAME_FACING")) {
+      // As in the DiffIPC teaser: both bunnies face -x, so A's tail hits B's face.
+      real minX = 1e9_r;
+      for (int i = 0; i < _nn; ++i) minX = std::min(minX, _coords[3 * i]);
+      wb.SetTranslation(Real3{gap / 2 - minX, 1e-3_r, 0_r});
+    } else {
+      wb.SetRotation(Quaternion::FromAxisAngle(Real3{0_r, 1_r, 0_r}, kPI));
+      wb.SetTranslation(Real3{maxX + gap / 2, 1e-3_r, 0_r});
+    }
     _a = CreateBunny(wa, "BunnyA");
     _b = CreateBunny(wb, "BunnyB");
     MakeDifferentiable();

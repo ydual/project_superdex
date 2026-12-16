@@ -65,6 +65,7 @@ class BunnyOnBunny : public test::DeformableGradientTest {
   std::vector<int> _tets;
   int _nn = 0;
   StateHandle _initial{};
+  Real3 _offsetA{};  // extra start offset of bunny A (Forward: back along its launch, so it hits B the same way)
 
   Actor* CreateBunny(TransformRT const& worldFromLocal, char const* name) {
     SoftActorParams params;
@@ -102,7 +103,7 @@ class BunnyOnBunny : public test::DeformableGradientTest {
     for (int i = 0; i < _nn; ++i) maxX = std::max(maxX, _coords[3 * i]);
     _scene->SetGravity(Real3{});
     TransformRT wa = TransformRT::Identity();
-    wa.SetTranslation(Real3{-maxX - 0.005_r, 0_r, 0_r});
+    wa.SetTranslation(Real3{-maxX - 0.005_r, 0_r, 0_r} + _offsetA);
     TransformRT wb = TransformRT::Identity();
     wb.SetRotation(Quaternion::FromAxisAngle(Real3{0_r, 1_r, 0_r}, kPI));
     wb.SetTranslation(Real3{maxX + 0.005_r, 0_r, 0_r});
@@ -327,6 +328,23 @@ TEST_F(BunnyOnBunny, Run) {
       }
     }
   }
+}
+
+// One forward run of the hidden launch for rendering. A starts APPROACH seconds (default 0.4) back along
+// its launch, so the hit is the same as in Run, and the run continues POST seconds (default 0.5) after
+// the original start. Frames of both bunnies' nodes are written to REC_DIR/forward.txt every step.
+TEST_F(BunnyOnBunny, Forward) {
+  V3 const v{0.8, 0.12, -0.08};
+  double const approach = std::getenv("APPROACH") ? std::atof(std::getenv("APPROACH")) : 0.4;
+  double const post = std::getenv("POST") ? std::atof(std::getenv("POST")) : 0.5;
+  _offsetA = Real3{real(-v[0] * approach), real(-v[1] * approach), real(-v[2] * approach)};
+  Build();
+  kSteps = int(std::lround((approach + post) / double(kStep)));
+  std::string const dir = std::getenv("REC_DIR") ? std::getenv("REC_DIR") : ".";
+  auto t0 = std::chrono::steady_clock::now();
+  int nc = 0;
+  V3 const c = Simulate(v, nullptr, nullptr, (dir + "/forward.txt").c_str(), &nc);
+  printf("FORWARD steps %d centroidB %.6f %.6f %.6f notConv %d %.1fs\n", kSteps, c[0], c[1], c[2], nc, Sec(t0));
 }
 
 // Probes the forward map around V0: reproducibility, a 1D scan, and FD of the Jacobian at several steps.
