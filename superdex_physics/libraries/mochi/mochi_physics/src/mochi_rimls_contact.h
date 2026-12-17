@@ -361,67 +361,49 @@ void QueryRimlsCollider(
     Span<Real3 const> anchorPoints = {});
 
 /**
- * @brief The side of a two-sided surface that a point is on: the sign of the distance d of the
- * stage-start surface at it, 1 on a one-sided surface. False if the surface is not defined there.
- */
-[[nodiscard]] bool RimlsSide(
-    rimls::RimlsMesh const& meshStageStart,
-    rimls::RimlsParams const& params,
-    Span<int const> candidates,
-    bool twoSided,
-    Real3 const& point,
-    real& outSide);
-
-/**
- * @brief The lever of the chart of a point P of a contact (see RimlsChartedMaterialPoint): its
- * height above the stage-start contact surface along the frame normal m of the vertices with the
- * given weights, to first order, φ(P) (n·m), with φ(P) = side d(P) - thickness the contact distance
- * of the surface at P on the given side of a surface of half thickness thickness (d(P) on a
- * one-sided surface) and n = side ∇d / |∇d| the normal of the contact surface. The charted point
- * then turns about the contact surface, where the reaction acts, rather than about the frame of
- * the material point, which is far below it on a two-sided shell and below the edges of a volume.
- * An anchor starts at the point of a contact, near the contact surface, where the lever is about
- * the depth of the point, close to the 0 of the chart without an anchor. 0 if the surface is not
- * defined at P or the frame normal vanishes.
- */
-[[nodiscard]] real RimlsLever(
-    rimls::RimlsMesh const& meshStageStart,
-    rimls::RimlsParams const& params,
-    Span<int const> candidates,
-    real thickness,
-    real side,
-    Real3 const& point,
-    Span<int const> vertices,
-    Span<real const> weights);
-
-/**
  * @brief Material point of a contact charted at its anchor point (see QueryRimlsCollider): with p̄
  * the stage-start blend Σ_j w_j p0_j of the vertices of its material point, and X(P) the position
- * on the surface P of the chart (α, λ) of the anchor point A on the stage-start surface P0, with
- * the lever λ of A (see RimlsLever) in place of its height above the frame (see
+ * on the surface P of the chart (α, β) of the anchor point A on the stage-start surface P0 (see
  * rimls::RimlsMesh::ChartedPosition), the material point on P is p̄ + X(P) - X(P0), which is p̄ on
  * P0 and moves with X.
  */
+/**
+ * @brief The lever of the charted point of a contact (see RimlsChartedMaterialPoint), from the
+ * height β of its anchor point above the stage-start frame of its material point, on a surface of
+ * half thickness thickness: the height above the contact surface on the side of the sample (side,
+ * see RimlsSampleSide), β - side thickness, if it has an anchor, and 0 if not, for which the point
+ * is the foot of the sample on the contact surface. The reaction then acts on the contact surface,
+ * offset along the frame normal by the depth of the anchor point below it: on a two-sided shell,
+ * whose contact surface is far from its mid-surface, it leaves out the moment of the contact skin.
+ */
+[[nodiscard]] real RimlsLever(real beta, bool anchored, real thickness, real side);
+
+/**
+ * @brief The side of the stage-start frame of a material point (see RimlsChartedMaterialPoint) that
+ * the stage-start position of its sample is on: 1 above, along the frame normal, and -1 below. It
+ * changes only where the sample crosses the blend of the material point, deep in a contact.
+ */
+[[nodiscard]] real RimlsSampleSide(
+    rimls::RimlsMesh const& meshStageStart,
+    Real3 const& sample,
+    Span<int const> vertices,
+    Span<real const> weights);
+
 struct RimlsChartedMaterialPoint {
   Real3 blendStageStart = {};
   Real3 chartedStageStart = {};
   DynamicArray<real> alphas;
   real beta = 0_r;
 
-  /// @brief Charts the anchor point on the stage-start surface, the blend plus anchorRelative, with
-  /// its lever (see RimlsLever) on the side of the sample of a surface of half thickness
-  /// thickness, whose distance the candidates near the sample give; without an anchor, null, the
-  /// stage-start position of the sample unanchoredPoint, with no lever: the foot of the sample on
-  /// the frame plane, near the contact surface for the shallow contacts that start. False if the
-  /// material point has no frame normal or the surface is not defined at the sample.
+  /// @brief Charts the anchor point on the stage-start surface: the blend plus anchorRelative, or
+  /// unanchoredPoint if null, with its lever (see RimlsLever) on a surface of half thickness
+  /// thickness. False if the material point has no frame normal.
   bool Chart(
       rimls::RimlsMesh const& meshStageStart,
       rimls::RimlsParams const& params,
       Real3 const* anchorRelative,
       Real3 const& unanchoredPoint,
       real thickness,
-      bool twoSided,
-      Span<int const> candidates,
       Span<int const> vertices,
       Span<real const> weights);
 
