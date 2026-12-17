@@ -577,7 +577,7 @@ void RimlsMesh::FrameSupport(
     DynamicArray<real>& outFrameWeights) const {
   MOCHI_ASSERT_VERBOSE(vertices.size() == weights.size());
   outVertices.assign(vertices.begin(), vertices.end());
-  for (int const vertex : vertices) {
+  for (int const vertex : SpreadFraction(vertices, weights) > 0.0 ? vertices : Span<int const>{}) {
     for (int j = _incidentOffsets[vertex]; j < _incidentOffsets[vertex + 1]; ++j) {
       for (int const corner : _triangles[_incidentTriangles[j]]) {
         outVertices.push_back(corner);
@@ -606,6 +606,7 @@ void RimlsMesh::SpreadFrameWeights(
   std::fill(outFrameWeights.begin(), outFrameWeights.end(), 0_r);
   // Per thread, so that it doesn't allocate.
   thread_local DynamicArray<int> ring;
+  double const spread = SpreadFraction(vertices, weights);
   double sum = 0.0;
   auto add = [&](int vertex, double weight) {
     auto const it = std::lower_bound(vertices.begin(), vertices.end(), vertex);
@@ -630,13 +631,13 @@ void RimlsMesh::SpreadFrameWeights(
     }
     std::sort(ring.begin(), ring.end());
     ring.erase(std::unique(ring.begin(), ring.end()), ring.end());
-    if (ring.empty()) {
+    if (ring.empty() || spread == 0.0) {
       add(vertex, w);
       continue;
     }
-    add(vertex, 0.5 * w);
+    add(vertex, (1.0 - spread) * w);
     for (int const neighbor : ring) {
-      add(neighbor, 0.5 * w / double(ring.size()));
+      add(neighbor, spread * w / double(ring.size()));
     }
   }
   if (sum > 0.0) {
@@ -729,6 +730,38 @@ D3 FrameVector(std::array<D3, 3> const& a, D3 const& g, D3 const& u) {
   return CofactorTimes(a, g) + double(kChartFrameNormalBlend) * FrobeniusSqr(a) * u;
 }
 } // namespace
+
+double RimlsMesh::SpreadFraction(Span<int const> vertices, Span<real const> weights) const {
+  // The flatness δ = |cof(A) g| / ‖A‖² of the affine fit of the material point alone, A the
+  // weighted covariance of its vertices: about 1/2 for a fit with a plane, 0 for vertices on a
+  // line.
+  Real3 g;
+  real length = 0_r;
+  if (!FrameNormal(vertices, weights, g, length)) {
+    return 0.0;
+  }
+  D3 mean = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    mean += double(weights[k]) * ToD(_positions[vertices[k]]);
+  }
+  std::array<D3, 3> a = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    D3 const d = ToD(_positions[vertices[k]]) - mean;
+    for (int i = 0; i < 3; ++i) {
+      a[i] += double(weights[k]) * d[i] * d;
+    }
+  }
+  double const norm = FrobeniusSqr(a);
+  if (!(norm > 0.0)) {
+    return 0.5;
+  }
+  double const flatness = Norm(CofactorTimes(a, ToD(g))) / norm;
+  // 1/2 below kFlat0, 0 above kFlat1, and C² in between.
+  constexpr double kFlat0 = 0.05;
+  constexpr double kFlat1 = 0.2;
+  double const t = std::clamp((flatness - kFlat0) / (kFlat1 - kFlat0), 0.0, 1.0);
+  return 0.5 * (1.0 - t * t * t * (10.0 - t * (15.0 - 6.0 * t)));
+}
 
 std::array<Real3, 3> RimlsMesh::ChartFrameColumns(
     Span<int const> vertices,

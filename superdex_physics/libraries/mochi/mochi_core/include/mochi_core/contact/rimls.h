@@ -328,11 +328,12 @@ class RimlsMesh {
 
   /**
    * @brief The vertices and weights of the frame of a chart of a material point (see @ref
-   * ChartFrame): each vertex of the material point keeps half its weight, and spreads the other
-   * half evenly over its neighbors, the other vertices of its triangles, if it has any. The
-   * weights of the material point, the frame weights, and the vertices, sorted and unique, are
-   * 1-to-1. A material point on a shell may have only two vertices, on a line; with their
-   * neighbors, the affine fit of the frame has a plane.
+   * ChartFrame). A material point on a shell may have only two vertices, on a line: then each
+   * vertex keeps half its weight and spreads the other half evenly over its neighbors, the other
+   * vertices of its triangles, if it has any, so that the affine fit of the frame has a plane. The
+   * share goes smoothly to zero as the fit of the material point alone gets a plane, which it
+   * then keeps. The weights of the material point, the frame weights, and the vertices, sorted
+   * and unique, are 1-to-1.
    */
   void FrameSupport(
       Span<int const> vertices,
@@ -460,6 +461,9 @@ class RimlsMesh {
  private:
   // U = Σ_j w_j n_j.
   [[nodiscard]] Double3 BlendedNormal(Span<int const> vertices, Span<real const> weights) const;
+  // The share of the weights of a material point that its vertices spread over their neighbors in
+  // its frame (see FrameSupport), from the flatness of its own affine fit.
+  [[nodiscard]] double SpreadFraction(Span<int const> vertices, Span<real const> weights) const;
 
   // Recomputes the normal of a vertex from the positions.
   void UpdateNormal(int vertex);
