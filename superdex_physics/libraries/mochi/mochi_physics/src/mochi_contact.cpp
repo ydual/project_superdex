@@ -837,6 +837,14 @@ static void QueryRimls(
       std::ignore = GetRimlsSelfSample(reg, colliding, collider, sampleOf(i), selfSamples[i]);
     }
   }
+  // The anchors of the contacts at the current time, at which their material points are charted.
+  DynamicArray<int> anchored;
+  DynamicArray<Real3> anchorPoints;
+  if constexpr (kTimeStep == TimeStep::Current) {
+    if (!materialPositions.empty()) {
+      GetRimlsAnchorPoints(reg, colliding, collider, numPoints, sampleOf, anchored, anchorPoints);
+    }
+  }
   // With explicit normals, friction acts in the plane of the stage-start normal of the collider,
   // unless the pair takes the normal of the colliding actor (see ComputeBatchDissipationNormal).
   bool slipOnStageStartNormal = false;
@@ -869,7 +877,9 @@ static void QueryRimls(
       rimlsCollider.frozen ? MakeConstSpan(frozenContacts) : Span<int const>{},
       captured,
       slipOnStageStartNormal,
-      MakeConstSpan(selfSamples));
+      MakeConstSpan(selfSamples),
+      MakeConstSpan(anchored),
+      MakeConstSpan(anchorPoints));
   if constexpr (kTimeStep == TimeStep::Current) {
     if (rimlsCollider.capturing && !indicesToQuery.empty() && !captured.empty()) {
       CRimlsCollider::FrozenContacts* contacts = rimlsCollider.FindFrozenContacts(colliding);
@@ -4447,8 +4457,6 @@ ContactEvalConfig mochi::MakeContactEvalConfigForCollider(
       HasFrictionAnchors(reg, colliding, collider) && pairParams.preferElastoPlasticFriction;
   // Contact positions relative to a material point of a deformable surface are in axes that do not
   // turn with it: their anchor offsets keep only their tangential part.
-  config.tangentialAnchorOffsets =
-      config.elastoPlasticFriction && reg.all_of<TagDeformableFrictionAnchors>(collider);
   return config;
 }
 

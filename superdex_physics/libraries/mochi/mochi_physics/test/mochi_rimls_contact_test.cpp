@@ -118,6 +118,8 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
   // The patch starts uphill, close to its resting height.
   static constexpr real kTopStartX = -0.2_r * kScale;
   static constexpr real kTimeStep = 0.005_r;
+  // Scale of the bending stiffness of the patch.
+  real _topBendingScale = 1_r;
 
   ShellActorParams MakeShellParams(
       int n, real coulombFrictionCoefficient, bool preferElastoPlasticFriction) {
@@ -160,6 +162,8 @@ class MochiRimlsShellFrictionScene : public test::MochiSceneTestBase {
     ShellActorParams topParams =
         MakeShellParams(kN / 2, coulombFrictionCoefficient, preferElastoPlasticFriction);
     topParams.worldFromLocal.SetTranslation(Real3{kTopStartX, 0_r, kContactRadius});
+    topParams.material.bendingAlpha *= _topBendingScale;
+    topParams.material.bendingBeta *= _topBendingScale;
     _topActor = CreateShellActor(_scene, topParams, ErrorAssert{});
 
     ImlsColliderParams const imlsParams{.radius = kImlsRadius};
@@ -326,7 +330,11 @@ TEST_F(MochiRimlsShellFrictionScene, PatchCreepsWithVelocityRegularizedFriction)
   EXPECT_GT(Abs(slide), 5_r * ContactParams{}.preslidingDisplacement);
 }
 
+// The friction of the contacts acts at their points, on the skin of the slope, half a cell above
+// its mid-surface: its moment would bend the patch at its default bending stiffness, which takes
+// it off the rigid block-on-slope slide. The patch is a thousand times stiffer in bending.
 TEST_F(MochiRimlsShellFrictionScene, PatchSlidesAboveFrictionAngle) {
+  _topBendingScale = 1000_r;
   constexpr real kSlopeTangent = 1_r;
   constexpr real kFriction = 0.5_r;
   constexpr real kDuration = 0.3_r;

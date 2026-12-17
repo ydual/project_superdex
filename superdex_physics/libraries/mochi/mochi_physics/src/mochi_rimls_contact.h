@@ -90,6 +90,18 @@ struct RimlsStageStartJacobian {
   // Derivatives of the weights: of the weight of vertex k in row k, one value per column.
   DynamicArray<real> dWeights;
 
+  // The chart of the material point at the anchor point A of the contact (see
+  // RimlsChartedMaterialPoint), 1-to-1 with the vertices, if charted: A = x0 - z, with x0 the
+  // stage-start position of the sample and z its anchor offset. Its derivatives at fixed A, per
+  // column as dWeights, and wrt A: of α_k in row k, 3 values per row, and of β.
+  bool charted = false;
+  DynamicArray<real> alphas;
+  real beta = 0_r;
+  DynamicArray<real> dAlphas;
+  DynamicArray<real> dBeta;
+  DynamicArray<real> dAlphasAnchor;
+  Real3 dBetaAnchor = {};
+
   [[nodiscard]] int NumColumns() const {
     return kSpaceDim3 * (1 + isize(vertices));
   }
@@ -303,6 +315,16 @@ void UpdateRimlsColliderStageStart(
  * points (see GetRimlsSelfSample): each evaluation of the surface for a point leaves out the
  * vertices near it at rest. Without them, a self pair yields no contacts.
  *
+ * With materialPositions, the material point of a contact is the point of the surface charted at
+ * its anchor point (see rimls::RimlsMesh::ChartPoint), on the stage-start surface, from the
+ * vertices and weights of its material point: the anchor point is the stage-start blend of the
+ * vertices plus the anchor point relative to it, given in anchorPoints for the points with a
+ * nonzero entry in anchored (1-to-1 with the points, or empty for none), and the stage-start
+ * position of the point otherwise. The contact position is relative to the stage-start blend, moved
+ * with the charted point from the stage start (see RimlsChartedMaterialPoint), so that it is that
+ * of the blend at the stage start, and the Jacobians move the material point with the Jacobians of
+ * the charted point (see rimls::RimlsMesh::EvaluateContactWithPointJacobians).
+ *
  * With non-empty frozenContacts, 1-to-1 with the points, it detects the contacts of the points with
  * a nonzero entry only, whatever their distance. With non-null outCaptured, 1-to-1 with the points,
  * it sets the entries of the points it detects to 1.
@@ -334,7 +356,71 @@ void QueryRimlsCollider(
     Span<int const> frozenContacts = {},
     Span<int> outCaptured = {},
     bool slipOnStageStartNormal = false,
-    Span<RimlsSelfSample const> selfSamples = {});
+    Span<RimlsSelfSample const> selfSamples = {},
+    Span<int const> anchored = {},
+    Span<Real3 const> anchorPoints = {});
+
+/**
+ * @brief Material point of a contact charted at its anchor point (see QueryRimlsCollider): with p̄
+ * the stage-start blend Σ_j w_j p0_j of the vertices of its material point, and X(P) the position
+ * on the surface P of the chart (α, β) of the anchor point A on the stage-start surface P0 (see
+ * rimls::RimlsMesh::ChartedPosition), the material point on P is p̄ + X(P) - X(P0), which is p̄ on
+ * P0 and moves with X.
+ */
+/// @brief The height β of the charted point of a contact without an anchor (see
+/// RimlsChartedMaterialPoint), saturated smoothly at lever: lever tanh(β / lever), 0 if lever is 0.
+[[nodiscard]] real SaturateRimlsLever(real beta, real lever);
+
+/// @brief The lever of the contacts without an anchor on a surface: a fiftieth of the support
+/// radius, whatever the thickness of the surface.
+[[nodiscard]] inline real RimlsUnanchoredLever(CRimlsCollider const& collider, real /*thickness*/) {
+  return 0.02_r * collider.params.radius;
+}
+
+struct RimlsChartedMaterialPoint {
+  Real3 blendStageStart = {};
+  Real3 chartedStageStart = {};
+  DynamicArray<real> alphas;
+  real beta = 0_r;
+
+  /// @brief Charts the anchor point on the stage-start surface: the blend plus anchorRelative, or
+  /// unanchoredPoint if null, whose height β above the surface is then clamped to
+  /// [-unanchoredLever, unanchoredLever]: a contact without an anchor has its point on the skin of
+  /// the surface below its sample (see RimlsChartedMaterialPoint). False if the material point has
+  /// no frame normal.
+  bool Chart(
+      rimls::RimlsMesh const& meshStageStart,
+      rimls::RimlsParams const& params,
+      Real3 const* anchorRelative,
+      Real3 const& unanchoredPoint,
+      real unanchoredLever,
+      Span<int const> vertices,
+      Span<real const> weights);
+
+  /// @brief The material point on a surface.
+  [[nodiscard]] Real3 Position(
+      rimls::RimlsMesh const& mesh,
+      Span<int const> vertices,
+      Span<real const> weights) const {
+    return blendStageStart +
+        (mesh.ChartedPosition(vertices, weights, MakeConstSpan(alphas), beta) - chartedStageStart);
+  }
+};
+
+/**
+ * @brief The Active friction anchors of samples of a colliding actor on a RIMLS collider, for the
+ * charts of their material points (see QueryRimlsCollider): outAnchored[i] is 1 for the samples
+ * sampleOf(i), i < numPoints, with an anchor, whose point relative to the stage-start blend of its
+ * material point is outAnchorPoints[i]. Both are left empty if no sample has an anchor.
+ */
+void GetRimlsAnchorPoints(
+    entt::registry const& reg,
+    entt::entity colliding,
+    entt::entity collider,
+    int numPoints,
+    std::function<int(int)> const& sampleOf,
+    DynamicArray<int>& outAnchored,
+    DynamicArray<Real3>& outAnchorPoints);
 
 /// @brief Maps the contact samples of a colliding actor to the frame of a collider, at a time step.
 struct RimlsSampleFrame {
@@ -407,6 +493,13 @@ bool AssembleRimlsStageStartGradient(
  * to outCurr and outPrev, and returns that wrt the stage-start position x0 of the sample through the
  * weights. The caller adds the terms of the sample, slipBar for x and -slipBar for x0. The
  * displacements are those of the collider, current and at the stage start.
+ *
+ * For a charted contact (see RimlsStageStartJacobian::charted), p - p0 = x - x0 - (X(P) - X(P0))
+ * instead, with X the charted point, at the anchor point A = x0 - z: the vertices move it by their
+ * Jacobians K_j at either time, the chart and the weights of its frame normal depend on the
+ * stage-start state, and the chart on A. The returned gradient wrt x0 includes that through A, and
+ * outAnchorOffsetGrad gets that wrt the anchor offset z through A (zero otherwise). The surfaces
+ * must hold the states of the step.
  */
 [[nodiscard]] Real3 AddRimlsSlipAdjoint(
     CRimlsCollider const& collider,
@@ -415,7 +508,25 @@ bool AssembleRimlsStageStartGradient(
     ColumnVectorView<real const> displacements,
     ColumnVectorView<real const> displacementsStageStart,
     ColumnVectorView<real> outCurr,
-    ColumnVectorView<real> outPrev);
+    ColumnVectorView<real> outPrev,
+    Real3& outAnchorOffsetGrad);
+
+/**
+ * @brief Terms of a charted contact (see RimlsStageStartJacobian::charted) in the solve adjoint of
+ * its anchor offset z, given a displacement mu of the collider DoFs: the move Σ_j K_j mu_j of its
+ * charted point X, with K_j its Jacobians on the current surface, and the derivatives wrt the
+ * anchor point A, column c for A_c, of the move D = X(P) - X(P0) of the step (outDMoveDAnchor) and
+ * of Σ_j K_j mu_j (outDJacMoveDAnchor). The surfaces must hold the states of the step.
+ */
+void RimlsChartedAnchorSolveTerms(
+    CRimlsCollider const& collider,
+    RimlsStageStartJacobian const& jacobian,
+    ColumnVectorView<real const> displacements,
+    ColumnVectorView<real const> displacementsStageStart,
+    ColumnVectorView<real const> mu,
+    Real3& outJacMove,
+    std::array<Real3, 3>& outDMoveDAnchor,
+    std::array<Real3, 3>& outDJacMoveDAnchor);
 
 /**
  * @brief Back-propagates an adjoint gBar of the RIMLS gradient g = ∂d/∂x of a frozen contact, at

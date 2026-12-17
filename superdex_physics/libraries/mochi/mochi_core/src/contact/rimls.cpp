@@ -20,8 +20,10 @@
 #include <mochi_core/utils/math_utils.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
+#include <tuple>
 
 namespace mochi::rimls {
 
@@ -79,6 +81,12 @@ struct MaterialPointScratch {
 struct EvaluateContactScratch {
   DynamicArray<int> gradIndices;
   DynamicArray<Real3> vertexGrads;
+};
+
+struct ChartScratch {
+  DynamicArray<int> indices;
+  DynamicArray<D3> rows; // Three per entry: the gradients of m_0, m_1 and m_2 wrt the vertex.
+  DynamicArray<int> order;
 };
 
 template <class ScratchT>
@@ -534,6 +542,276 @@ bool RimlsMesh::EvaluateContact(
       for (int c = 0; c < 3; ++c) {
         jac[r][c] =
             real(-n[r] * row[c] + w * ((r == c ? 1.0 : 0.0) - n[r] * g[c] * invNDotG));
+      }
+    }
+    outVertexIndices.push_back(takeA ? gradIndices[a] : pointVertices[b]);
+    outVertexJacs.push_back(jac);
+    a += takeA ? 1 : 0;
+    b += takeB ? 1 : 0;
+  }
+  return true;
+}
+
+bool RimlsMesh::FrameNormal(
+    Span<int const> vertices,
+    Span<real const> weights,
+    Real3& outNormal,
+    real& outLength) const {
+  MOCHI_ASSERT_VERBOSE(vertices.size() == weights.size());
+  D3 u = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    u += double(weights[k]) * ToD(_normals[vertices[k]]);
+  }
+  double const len = Norm(u);
+  outLength = real(len);
+  outNormal = len > 0.0 ? ToR(u / len) : Real3{};
+  return len > 0.0;
+}
+
+bool RimlsMesh::ChartPoint(
+    Real3 const& point,
+    Span<int const> vertices,
+    Span<real const> weights,
+    RimlsParams const& params,
+    Span<real> outAlphas,
+    real& outBeta) const {
+  MOCHI_ASSERT_VERBOSE(vertices.size() == weights.size() && outAlphas.size() == vertices.size());
+  Real3 mR;
+  real uLength = 0_r;
+  if (!FrameNormal(vertices, weights, mR, uLength)) {
+    std::fill(outAlphas.begin(), outAlphas.end(), 0_r);
+    outBeta = 0_r;
+    return false;
+  }
+  D3 const m = ToD(mR);
+  // An orthonormal basis of the plane normal to m, from the axis least aligned with it.
+  int axis = 0;
+  for (int c = 1; c < 3; ++c) {
+    if (std::abs(m[c]) < std::abs(m[axis])) {
+      axis = c;
+    }
+  }
+  D3 e = {};
+  e[axis] = 1.0;
+  D3 t1 = Cross(m, e);
+  t1 = t1 / Norm(t1);
+  D3 const t2 = Cross(m, t1);
+  D3 mean = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    mean += double(weights[k]) * ToD(_positions[vertices[k]]);
+  }
+  double const reg = double(params.chartRegularization) * double(params.radius) * double(params.radius);
+  double c00 = reg;
+  double c01 = 0.0;
+  double c11 = reg;
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    D3 const d = ToD(_positions[vertices[k]]) - mean;
+    double const a = Dot(t1, d);
+    double const b = Dot(t2, d);
+    double const w = double(weights[k]);
+    c00 += w * a * a;
+    c01 += w * a * b;
+    c11 += w * b * b;
+  }
+  double const det = c00 * c11 - c01 * c01;
+  D3 const y = ToD(point) - mean;
+  double const ya = Dot(t1, y);
+  double const yb = Dot(t2, y);
+  // C⁻¹ Tᵀ (y - p̄).
+  double const ga = det > 0.0 ? (c11 * ya - c01 * yb) / det : 0.0;
+  double const gb = det > 0.0 ? (c00 * yb - c01 * ya) / det : 0.0;
+  D3 reproduced = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    D3 const p = ToD(_positions[vertices[k]]);
+    D3 const d = p - mean;
+    double const alpha = double(weights[k]) * (1.0 + Dot(t1, d) * ga + Dot(t2, d) * gb);
+    outAlphas[k] = real(alpha);
+    reproduced += alpha * p;
+  }
+  outBeta = real(Dot(m, ToD(point) - reproduced));
+  return true;
+}
+
+Real3 RimlsMesh::ChartedPosition(
+    Span<int const> vertices,
+    Span<real const> weights,
+    Span<real const> alphas,
+    real beta) const {
+  MOCHI_ASSERT_VERBOSE(vertices.size() == weights.size() && alphas.size() == vertices.size());
+  D3 position = {};
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    position += double(alphas[k]) * ToD(_positions[vertices[k]]);
+  }
+  Real3 m;
+  real uLength = 0_r;
+  std::ignore = FrameNormal(vertices, weights, m, uLength);
+  return ToR(position + double(beta) * ToD(m));
+}
+
+void RimlsMesh::ChartedJacobians(
+    Span<int const> vertices,
+    Span<real const> weights,
+    Span<real const> alphas,
+    real beta,
+    DynamicArray<int>& outVertices,
+    DynamicArray<NdArray<real, 3, 3>>& outJacs) const {
+  MOCHI_ASSERT_VERBOSE(vertices.size() == weights.size() && alphas.size() == vertices.size());
+  outVertices.clear();
+  outJacs.clear();
+  ChartScratch& scratch = GetScratch<ChartScratch>();
+  DynamicArray<int>& indices = scratch.indices;
+  DynamicArray<D3>& rows = scratch.rows;
+  indices.clear();
+  rows.clear();
+  // The α_j I part, with zero rows of m.
+  for (size_t k = 0; k < vertices.size(); ++k) {
+    indices.push_back(vertices[k]);
+    rows.push_back(D3{});
+    rows.push_back(D3{});
+    rows.push_back(D3{});
+  }
+  Real3 mR;
+  real uLength = 0_r;
+  double const b = double(beta);
+  if (b != 0.0 && FrameNormal(vertices, weights, mR, uLength)) {
+    D3 const m = ToD(mR);
+    Span<Real3 const> const pos = MakeConstSpan(_positions);
+    // Row r: the gradient of m_r. m = U / |U|  =>  Ū = (I - m mᵀ) e_r / |U|, n̄_k = w_k Ū, and
+    // n_k = u_k / |u_k|  =>  ū_k = (I - n_k n_kᵀ) n̄_k / |u_k|, through the incident triangles.
+    for (size_t k = 0; k < vertices.size(); ++k) {
+      int const vertex = vertices[k];
+      double const w = double(weights[k]);
+      D3 const n = ToD(_normals[vertex]);
+      double const len = double(_normalLengths[vertex]);
+      if (!(len > 0.0) || w == 0.0) {
+        continue;
+      }
+      std::array<D3, 3> barU;
+      for (int r = 0; r < 3; ++r) {
+        D3 e = {};
+        e[r] = 1.0;
+        D3 const barCapU = (e - m[r] * m) / double(uLength);
+        D3 const barN = w * barCapU;
+        barU[r] = (barN - Dot(n, barN) * n) / len;
+      }
+      for (int j = _incidentOffsets[vertex]; j < _incidentOffsets[vertex + 1]; ++j) {
+        Int3 const& tri = _triangles[_incidentTriangles[j]];
+        D3 const p0 = ToD(pos[tri[0]]);
+        D3 const e1 = ToD(pos[tri[1]]) - p0;
+        D3 const e2 = ToD(pos[tri[2]]) - p0;
+        std::array<std::array<D3, 3>, 3> grads; // [corner][row]
+        for (int r = 0; r < 3; ++r) {
+          D3 const barE1 = Cross(e2, barU[r]);
+          D3 const barE2 = Cross(barU[r], e1);
+          grads[0][r] = -(barE1 + barE2);
+          grads[1][r] = barE1;
+          grads[2][r] = barE2;
+        }
+        for (int corner = 0; corner < 3; ++corner) {
+          indices.push_back(tri[corner]);
+          for (int r = 0; r < 3; ++r) {
+            rows.push_back(grads[corner][r]);
+          }
+        }
+      }
+    }
+  }
+  // Merge duplicates, sorted by vertex; the α_j of the material point come first among equals.
+  DynamicArray<int>& order = scratch.order;
+  order.resize_noinit(indices.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(
+      order.begin(), order.end(), [&](int x, int y) { return indices[x] < indices[y]; });
+  DynamicArray<std::array<D3, 3>> merged;
+  for (int const o : order) {
+    if (outVertices.empty() || outVertices.back() != indices[o]) {
+      outVertices.push_back(indices[o]);
+      merged.push_back({});
+    }
+    for (int r = 0; r < 3; ++r) {
+      merged.back()[r] += rows[3 * o + r];
+    }
+  }
+  outJacs.resize_noinit(outVertices.size());
+  size_t a = 0;
+  for (size_t v = 0; v < outVertices.size(); ++v) {
+    double alpha = 0.0;
+    while (a < vertices.size() && vertices[a] < outVertices[v]) {
+      ++a;
+    }
+    if (a < vertices.size() && vertices[a] == outVertices[v]) {
+      alpha = double(alphas[a]);
+    }
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        outJacs[v][r][c] = real((r == c ? alpha : 0.0) + b * merged[v][r][c]);
+      }
+    }
+  }
+}
+
+bool RimlsMesh::EvaluateContactWithPointJacobians(
+    Real3 const& x,
+    Span<int const> candidates,
+    RimlsParams const& params,
+    Span<int const> pointVertices,
+    Span<NdArray<real, 3, 3> const> pointJacs,
+    real& outDistance,
+    Real3& outGradX,
+    DynamicArray<int>& outVertexIndices,
+    DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+    Real3 const* slipNormal,
+    bool twoSided) const {
+  MOCHI_ASSERT(
+      pointVertices.size() == pointJacs.size() && !pointVertices.empty(),
+      "The material point needs vertices and their Jacobians.");
+  MOCHI_ASSERT_VERBOSE(std::is_sorted(pointVertices.begin(), pointVertices.end()));
+  outVertexIndices.clear();
+  outVertexJacs.clear();
+  EvaluateContactScratch& scratch = GetScratch<EvaluateContactScratch>();
+  DynamicArray<int>& gradIndices = scratch.gradIndices;
+  DynamicArray<Real3>& vertexGrads = scratch.vertexGrads;
+  bool const found = EvaluateWithEdgeFade(
+      x, candidates, params, twoSided, outDistance, outGradX, &gradIndices, &vertexGrads);
+  D3 const g = ToD(outGradX);
+  double const gNorm = Norm(g);
+  if (!found || !(gNorm > 0.0)) {
+    return false;
+  }
+  D3 const gHat = g / gNorm;
+  D3 n = gHat;
+  double invNDotG = 1.0 / gNorm;
+  if (slipNormal) {
+    D3 const given = ToD(*slipNormal);
+    double const givenNorm = Norm(given);
+    if (givenNorm > 0.0) {
+      D3 const nHat = given / givenNorm;
+      double const alignment = Dot(nHat, gHat);
+      if (std::abs(alignment) >= 0.001) {
+        n = nHat;
+        invNDotG = 1.0 / (alignment * gNorm);
+      }
+    }
+  }
+  size_t a = 0;
+  size_t b = 0;
+  while (a < gradIndices.size() || b < pointVertices.size()) {
+    bool const takeA = a < gradIndices.size() &&
+        (b == pointVertices.size() || gradIndices[a] <= pointVertices[b]);
+    bool const takeB = b < pointVertices.size() &&
+        (a == gradIndices.size() || pointVertices[b] <= gradIndices[a]);
+    D3 const row = takeA ? ToD(vertexGrads[a]) * invNDotG : D3{};
+    NdArray<real, 3, 3> jac;
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        double tangential = 0.0;
+        if (takeB) {
+          NdArray<real, 3, 3> const& k = pointJacs[b];
+          for (int s = 0; s < 3; ++s) {
+            tangential += ((r == s ? 1.0 : 0.0) - n[r] * g[s] * invNDotG) * double(k[s][c]);
+          }
+        }
+        jac[r][c] = real(-n[r] * row[c] + tangential);
       }
     }
     outVertexIndices.push_back(takeA ? gradIndices[a] : pointVertices[b]);

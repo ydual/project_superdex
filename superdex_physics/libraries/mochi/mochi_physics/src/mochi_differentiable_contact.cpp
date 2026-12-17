@@ -765,18 +765,17 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
           continue;
         }
         int const sample = result.sampleIndices[i];
-        // dw/dz_n = I.
+        // dw/dz_n = I, and the chart of a RIMLS contact at the anchor point.
         int const anchor = FindFrictionAnchorFromHint(
             activeIndex, MakeConstSpan(activeAnchors), sample, colliderId, activeHint);
-        if (anchor != kSentinelIndex) {
-          activeGrad->grads[anchor] += wBar[i];
-        }
+        Real3 anchorOffsetGrad = wBar[i];
         // dw/dx = R, dw/dx0 = -R, and the stage-start terms of the material point.
         Real3 gradSample = wBar[i];
         Real3 gradSampleStageStart = -wBar[i];
         if (rimls) {
           RimlsStageStartJacobian const* jacobian = frozen->FindStageStartJacobian(sample);
           MOCHI_ASSERT_VERBOSE(jacobian, "A frozen contact has stage-start derivatives.");
+          Real3 chartGrad;
           gradSampleStageStart += AddRimlsSlipAdjoint(
               *rimls,
               *jacobian,
@@ -784,7 +783,12 @@ void mochi::AccumulateDeformableAnchorAdvanceAdjoints(
               displacements->value,
               displacementsStageStart->value,
               AsView(*colliderGradCurr),
-              AsView(*colliderGradPrev));
+              AsView(*colliderGradPrev),
+              chartGrad);
+          anchorOffsetGrad += chartGrad;
+        }
+        if (anchor != kSentinelIndex) {
+          activeGrad->grads[anchor] += anchorOffsetGrad;
         }
         if (rimlsNormal) {
           Real3 const gradNormal = AddRimlsGradientAdjoint(
@@ -862,22 +866,32 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
       ContactParams const params = GetContactPairParams(reg, e, collider);
       ContactEvalConfig const colliderConfig =
           MakeContactEvalConfigForCollider(config, reg, e, collider, params);
-      // df/dz_n, the derivative of the per-unit-area force with respect to the anchor offset.
-      response.ResizeNoInit(numContacts, false, false, false, true);
+      bool const rigidCollider = IsDynamicRigidCollider(reg, collider);
+      auto const [rimls, frozen] = rigidCollider
+          ? std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>{}
+          : FindFrozenRimlsContacts(reg, e, collider);
+      // df/dz_n, the derivative of the per-unit-area force with respect to the anchor offset, and on
+      // a RIMLS surface the force, which the charts of the contacts map to the surface.
+      response.ResizeNoInit(numContacts, false, rimls != nullptr, false, true);
       ComputeCollisionResponse<GradTarget::Current>(
           result,
           params,
           colliderConfig,
           intState.dtStage,
           false,
-          false,
+          /*assemRes*/ rimls != nullptr,
           false,
           /*assemDForceAnchor*/ true,
           response);
-      bool const rigidCollider = IsDynamicRigidCollider(reg, collider);
-      auto const [rimls, frozen] = rigidCollider
-          ? std::pair<CRimlsCollider const*, CRimlsCollider::FrozenContacts const*>{}
-          : FindFrozenRimlsContacts(reg, e, collider);
+      // The normal of the slip of the RIMLS Jacobians (see QueryRimlsCollider).
+      bool const slipOnStageStartNormal = simParams.experimentalEval.explicitNormals &&
+          (params.frictionWithColliderNormal || !ValidCollidingNormals(reg, e));
+      auto const* displacements = rimls
+          ? &reg.get<CFinalDisplacementRef<TimeStep::Current> const>(collider).value
+          : nullptr;
+      auto const* displacementsStageStart = rimls
+          ? &reg.get<CFinalDisplacementRef<TimeStep::StageStart> const>(collider).value
+          : nullptr;
       VMatrix3x3r const colliderFromColliding =
           DeformableColliderFromColliding<TimeStep::Current>(reg, e, collider);
       CDiffForceGrad const* colliderForceGrad = (rimls || rigidCollider)
@@ -899,7 +913,23 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
         Vec4r dp = DotMatVec3x3(
             colliderFromColliding,
             ToSimd(deformable::InterpolateAtContactSample(reg, e, sample, forceGrad)));
-        if (rimls) {
+        RimlsStageStartJacobian const* chartJacobian = nullptr;
+        std::array<Real3, 3> dMoveDAnchor;
+        std::array<Real3, 3> dJacMoveDAnchor;
+        if (rimls && frozen->FindStageStartJacobian(sample)->charted) {
+          chartJacobian = frozen->FindStageStartJacobian(sample);
+          Real3 jacMove;
+          RimlsChartedAnchorSolveTerms(
+              *rimls,
+              *chartJacobian,
+              *displacements,
+              *displacementsStageStart,
+              AsConstView(*colliderForceGrad),
+              jacMove,
+              dMoveDAnchor,
+              dJacMoveDAnchor);
+          dp -= ToSimd(jacMove);
+        } else if (rimls) {
           RimlsStageStartJacobian const* jacobian = frozen->FindStageStartJacobian(sample);
           MOCHI_ASSERT_VERBOSE(jacobian, "A frozen contact has stage-start derivatives.");
           for (int k = 0; k < isize(jacobian->vertices); ++k) {
@@ -915,9 +945,31 @@ void mochi::AccumulateDeformableSolveAnchorAdjoints(
         if (rigidCollider) {
           dp += rigidFrame->Displacement(ToSimd(result.posColliding[i]), colliderForceGrad->data());
         }
-        activeGrad->grads[anchor] +=
-            ToReal3(DotVecMat3x3(dp, SimdSymToFull(response.dforceAnchor[i]))) *
-            samples.weights[sample];
+        Real3 grad = ToReal3(DotVecMat3x3(dp, SimdSymToFull(response.dforceAnchor[i])));
+        if (chartJacobian) {
+          // The anchor point A = x0 - z charts the contact: the slip moves with z by
+          // I + ∂D/∂A, and the Jacobians map the force f̃ = (I - g nᵀ / (n·g)) f to the surface by
+          // K_j, which change with A.
+          Real3 const g = result.sdfInfo.grad[i];
+          real const gNorm = Norm(g);
+          Real3 n = gNorm > 0_r ? g / gNorm : Real3{};
+          if (slipOnStageStartNormal) {
+            Real3 const given = result.sdfInfoStageStart.grad[i];
+            real const givenNorm = Norm(given);
+            if (givenNorm > 0_r && gNorm > 0_r && Abs(Dot(given / givenNorm, n)) >= 0.001_r) {
+              n = given / givenNorm;
+            }
+          }
+          real const nDotG = Dot(n, g);
+          Real3 const force = response.force[i];
+          Real3 const forceT = nDotG != 0_r ? force - (Dot(n, force) / nDotG) * g : Real3{};
+          Real3 extra = {};
+          for (int c = 0; c < kSpaceDim3; ++c) {
+            extra[c] = Dot(grad, dMoveDAnchor[c]) + Dot(forceT, dJacMoveDAnchor[c]);
+          }
+          grad += extra;
+        }
+        activeGrad->grads[anchor] += grad * samples.weights[sample];
       }
     });
   }
