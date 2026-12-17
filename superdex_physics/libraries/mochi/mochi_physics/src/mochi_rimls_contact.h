@@ -367,15 +367,27 @@ void QueryRimlsCollider(
  * rimls::RimlsMesh::ChartedPosition), the material point on P is p̄ + X(P) - X(P0), which is p̄ on
  * P0 and moves with X.
  */
-/// @brief The height β of the charted point of a contact without an anchor (see
-/// RimlsChartedMaterialPoint), saturated smoothly at lever: lever tanh(β / lever), 0 if lever is 0.
-[[nodiscard]] real SaturateRimlsLever(real beta, real lever);
+/**
+ * @brief The lever of the charted point of a contact (see RimlsChartedMaterialPoint), from the
+ * height β of its anchor point above the stage-start frame of its material point, on a surface of
+ * half thickness thickness: the height above the contact surface on the side of the sample (side,
+ * see RimlsSampleSide), β - side thickness, if it has an anchor, and 0 if not, for which the point
+ * is the foot of the sample on the contact surface. The reaction then acts on the contact surface,
+ * offset along the frame normal by the depth of the anchor point below it: on a two-sided shell,
+ * whose contact surface is far from its mid-surface, it leaves out the moment of the contact skin.
+ */
+[[nodiscard]] real RimlsLever(real beta, bool anchored, real thickness, real side);
 
-/// @brief The lever of the contacts without an anchor on a surface: a fiftieth of the support
-/// radius, whatever the thickness of the surface.
-[[nodiscard]] inline real RimlsUnanchoredLever(CRimlsCollider const& collider, real /*thickness*/) {
-  return 0.02_r * collider.params.radius;
-}
+/**
+ * @brief The side of the stage-start frame of a material point (see RimlsChartedMaterialPoint) that
+ * the stage-start position of its sample is on: 1 above, along the frame normal, and -1 below. It
+ * changes only where the sample crosses the blend of the material point, deep in a contact.
+ */
+[[nodiscard]] real RimlsSampleSide(
+    rimls::RimlsMesh const& meshStageStart,
+    Real3 const& sample,
+    Span<int const> vertices,
+    Span<real const> weights);
 
 struct RimlsChartedMaterialPoint {
   Real3 blendStageStart = {};
@@ -384,16 +396,14 @@ struct RimlsChartedMaterialPoint {
   real beta = 0_r;
 
   /// @brief Charts the anchor point on the stage-start surface: the blend plus anchorRelative, or
-  /// unanchoredPoint if null, whose height β above the surface is then clamped to
-  /// [-unanchoredLever, unanchoredLever]: a contact without an anchor has its point on the skin of
-  /// the surface below its sample (see RimlsChartedMaterialPoint). False if the material point has
-  /// no frame normal.
+  /// unanchoredPoint if null, with its lever (see RimlsLever) on a surface of half thickness
+  /// thickness. False if the material point has no frame normal.
   bool Chart(
       rimls::RimlsMesh const& meshStageStart,
       rimls::RimlsParams const& params,
       Real3 const* anchorRelative,
       Real3 const& unanchoredPoint,
-      real unanchoredLever,
+      real thickness,
       Span<int const> vertices,
       Span<real const> weights);
 

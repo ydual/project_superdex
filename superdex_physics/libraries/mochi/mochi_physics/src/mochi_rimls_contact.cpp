@@ -509,7 +509,7 @@ void QueryRimlsCollider(
               collider.params,
               hasAnchor ? &anchorPoints[i] : nullptr,
               materialPositions[i],
-              RimlsUnanchoredLever(collider, thickness),
+              thickness,
               MakeConstSpan(pointVertices),
               MakeConstSpan(pointWeights));
         }
@@ -652,8 +652,23 @@ void GetRimlsAnchorPoints(
   }
 }
 
-real SaturateRimlsLever(real beta, real lever) {
-  return lever > 0_r ? lever * std::tanh(beta / lever) : 0_r;
+real RimlsLever(real beta, bool anchored, real thickness, real side) {
+  return anchored ? beta - side * thickness : 0_r;
+}
+
+real RimlsSampleSide(
+    rimls::RimlsMesh const& meshStageStart,
+    Real3 const& sample,
+    Span<int const> vertices,
+    Span<real const> weights) {
+  Real3 m;
+  real length = 0_r;
+  std::ignore = meshStageStart.FrameNormal(vertices, weights, m, length);
+  Real3 blend = {};
+  for (int k = 0; k < isize(vertices); ++k) {
+    blend += weights[k] * meshStageStart.Positions()[vertices[k]];
+  }
+  return Dot(m, sample - blend) < 0_r ? -1_r : 1_r;
 }
 
 bool RimlsChartedMaterialPoint::Chart(
@@ -661,7 +676,7 @@ bool RimlsChartedMaterialPoint::Chart(
     rimls::RimlsParams const& params,
     Real3 const* anchorRelative,
     Real3 const& unanchoredPoint,
-    real unanchoredLever,
+    real thickness,
     Span<int const> vertices,
     Span<real const> weights) {
   Span<Real3 const> const positions = meshStageStart.Positions();
@@ -674,10 +689,12 @@ bool RimlsChartedMaterialPoint::Chart(
   if (!meshStageStart.ChartPoint(anchorPoint, vertices, weights, params, MakeSpan(alphas), beta)) {
     return false;
   }
-  if (!anchorRelative) {
-    // Moving the point along the frame normal changes β only.
-    beta = SaturateRimlsLever(beta, unanchoredLever);
-  }
+  // Moving the point along the frame normal changes β only.
+  beta = RimlsLever(
+      beta,
+      anchorRelative != nullptr,
+      thickness,
+      RimlsSampleSide(meshStageStart, unanchoredPoint, vertices, weights));
   chartedStageStart =
       meshStageStart.ChartedPosition(vertices, weights, MakeConstSpan(alphas), beta);
   return true;
@@ -699,7 +716,7 @@ static bool ComputeRimlsStageStartJacobian(
     RimlsSelfSample const* selfSample,
     bool chart,
     Real3 const* anchorRelative,
-    real unanchoredLever,
+    real thickness,
     RimlsStageStartJacobian& out) {
   rimls::RimlsParams const& params = collider.params;
   DynamicArray<int> candidates;
@@ -746,10 +763,12 @@ static bool ComputeRimlsStageStartJacobian(
     anchorPoint = blend + *anchorRelative;
   }
   out.alphas.resize(numVertices, 0_r);
-  // A contact without an anchor has its height above the surface clamped (see
-  // RimlsChartedMaterialPoint::Chart).
+  // The lever of the chart (see RimlsLever), on the side of the sample, which the derivatives
+  // leave as it is.
+  real const sampleSide = RimlsSampleSide(
+      scratch, x, MakeConstSpan(out.vertices), MakeConstSpan(out.weights));
   auto clampLever = [&](real beta) {
-    return anchorRelative ? beta : SaturateRimlsLever(beta, unanchoredLever);
+    return RimlsLever(beta, anchorRelative != nullptr, thickness, sampleSide);
   };
   out.charted = chart &&
       scratch.ChartPoint(
@@ -940,7 +959,7 @@ static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e)
                               isSelfSample[i] != 0 ? &selfSamples[i] : nullptr,
                               /*chart=*/contacts.inContact[samples[i]] != 0,
                               (!anchored.empty() && anchored[i] != 0) ? &anchorPoints[i] : nullptr,
-                              RimlsUnanchoredLever(collider, thickness),
+                              thickness,
                               jacobians[i])
                 ? 1
                 : 0;
