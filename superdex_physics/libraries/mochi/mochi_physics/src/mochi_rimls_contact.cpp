@@ -516,10 +516,13 @@ void QueryRimlsCollider(
         bool evaluated = false;
         if (hasChart) {
           collider.mesh.ChartedJacobians(
-              MakeConstSpan(pointVertices),
-              MakeConstSpan(pointWeights),
+              MakeConstSpan(charted.vertices),
+              MakeConstSpan(charted.weights),
+              MakeConstSpan(charted.frameWeights),
               MakeConstSpan(charted.alphas),
               charted.beta,
+              MakeConstSpan(charted.frameCoefs),
+              charted.frameRef,
               chartVertices,
               chartJacs);
           evaluated = collider.mesh.EvaluateContactWithPointJacobians(
@@ -565,8 +568,7 @@ void QueryRimlsCollider(
 
         Real3 materialPosition = {};
         if (hasChart) {
-          materialPosition = charted.Position(
-              collider.mesh, MakeConstSpan(pointVertices), MakeConstSpan(pointWeights));
+          materialPosition = charted.Position(collider.mesh);
         } else {
           for (int k = 0; k < isize(pointVertices); ++k) {
             materialPosition += pointWeights[k] * vertexPositions[pointVertices[k]];
@@ -652,18 +654,24 @@ void GetRimlsAnchorPoints(
   }
 }
 
-real RimlsLever(real beta, bool anchored, real thickness, real side) {
-  return anchored ? beta - side * thickness : 0_r;
+real RimlsLever(real beta, real thickness, real side) {
+  return beta - side * thickness;
 }
 
 real RimlsSampleSide(
     rimls::RimlsMesh const& meshStageStart,
     Real3 const& sample,
     Span<int const> vertices,
-    Span<real const> weights) {
+    Span<real const> weights,
+    Span<real const> frameWeights) {
+  thread_local DynamicArray<Real3> coefs;
+  coefs.resize_noinit(vertices.size());
+  Real3 ref;
   Real3 m;
   real length = 0_r;
-  std::ignore = meshStageStart.FrameNormal(vertices, weights, m, length);
+  std::ignore = meshStageStart.ChartFrame(vertices, weights, frameWeights, MakeSpan(coefs), ref) &&
+      meshStageStart.ChartFrameNormal(
+          vertices, weights, frameWeights, MakeConstSpan(coefs), ref, m, length);
   Real3 blend = {};
   for (int k = 0; k < isize(vertices); ++k) {
     blend += weights[k] * meshStageStart.Positions()[vertices[k]];
@@ -677,26 +685,47 @@ bool RimlsChartedMaterialPoint::Chart(
     Real3 const* anchorRelative,
     Real3 const& unanchoredPoint,
     real thickness,
-    Span<int const> vertices,
-    Span<real const> weights) {
+    Span<int const> pointVertices,
+    Span<real const> pointWeights) {
   Span<Real3 const> const positions = meshStageStart.Positions();
   blendStageStart = {};
-  for (int k = 0; k < isize(vertices); ++k) {
-    blendStageStart += weights[k] * positions[vertices[k]];
+  for (int k = 0; k < isize(pointVertices); ++k) {
+    blendStageStart += pointWeights[k] * positions[pointVertices[k]];
   }
+  meshStageStart.FrameSupport(pointVertices, pointWeights, vertices, weights, frameWeights);
   Real3 const anchorPoint = anchorRelative ? blendStageStart + *anchorRelative : unanchoredPoint;
   alphas.resize_noinit(isize(vertices));
-  if (!meshStageStart.ChartPoint(anchorPoint, vertices, weights, params, MakeSpan(alphas), beta)) {
+  frameCoefs.resize_noinit(isize(vertices));
+  if (!meshStageStart.ChartPoint(
+          anchorPoint,
+          MakeConstSpan(vertices),
+          MakeConstSpan(weights),
+          MakeConstSpan(frameWeights),
+          params,
+          MakeSpan(alphas),
+          beta,
+          MakeSpan(frameCoefs),
+          frameRef)) {
     return false;
   }
   // Moving the point along the frame normal changes β only.
   beta = RimlsLever(
       beta,
-      anchorRelative != nullptr,
       thickness,
-      RimlsSampleSide(meshStageStart, unanchoredPoint, vertices, weights));
-  chartedStageStart =
-      meshStageStart.ChartedPosition(vertices, weights, MakeConstSpan(alphas), beta);
+      RimlsSampleSide(
+          meshStageStart,
+          unanchoredPoint,
+          MakeConstSpan(vertices),
+          MakeConstSpan(weights),
+          MakeConstSpan(frameWeights)));
+  chartedStageStart = meshStageStart.ChartedPosition(
+      MakeConstSpan(vertices),
+      MakeConstSpan(weights),
+      MakeConstSpan(frameWeights),
+      MakeConstSpan(alphas),
+      beta,
+      MakeConstSpan(frameCoefs),
+      frameRef);
   return true;
 }
 
@@ -732,10 +761,29 @@ static bool ComputeRimlsStageStartJacobian(
           x, MakeConstSpan(candidates), params, distance, grad, &out.vertices, &vertexGrads)) {
     return false;
   }
-  // The weights are nonzero in the support only, where the distance depends on the vertices.
-  int const numVertices = isize(out.vertices);
+  // The weights are nonzero in the support only, where the distance depends on the vertices; the
+  // frame of a chart has the neighbors of the material point too (see
+  // rimls::RimlsMesh::FrameSupport).
   DynamicArray<int> pointVertices;
   DynamicArray<real> pointWeights;
+  if (chart &&
+      scratch.MaterialPoint(x, MakeConstSpan(candidates), params, pointVertices, pointWeights)) {
+    DynamicArray<int> frameVertices;
+    DynamicArray<real> frameWeights;
+    DynamicArray<real> unused;
+    scratch.FrameSupport(
+        MakeConstSpan(pointVertices),
+        MakeConstSpan(pointWeights),
+        frameVertices,
+        unused,
+        frameWeights);
+    for (int const vertex : frameVertices) {
+      out.vertices.push_back(vertex);
+    }
+    std::sort(out.vertices.begin(), out.vertices.end());
+    out.vertices.erase(std::unique(out.vertices.begin(), out.vertices.end()), out.vertices.end());
+  }
+  int const numVertices = isize(out.vertices);
   auto weightsAt = [&](Real3 const& at, DynamicArray<real>& outWeights) {
     outWeights.clear();
     outWeights.resize(numVertices, 0_r);
@@ -765,19 +813,28 @@ static bool ComputeRimlsStageStartJacobian(
   out.alphas.resize(numVertices, 0_r);
   // The lever of the chart (see RimlsLever), on the side of the sample, which the derivatives
   // leave as it is.
+  out.frameWeights.resize(numVertices, 0_r);
+  scratch.SpreadFrameWeights(
+      MakeConstSpan(out.vertices), MakeConstSpan(out.weights), MakeSpan(out.frameWeights));
   real const sampleSide = RimlsSampleSide(
-      scratch, x, MakeConstSpan(out.vertices), MakeConstSpan(out.weights));
-  auto clampLever = [&](real beta) {
-    return RimlsLever(beta, anchorRelative != nullptr, thickness, sampleSide);
-  };
+      scratch,
+      x,
+      MakeConstSpan(out.vertices),
+      MakeConstSpan(out.weights),
+      MakeConstSpan(out.frameWeights));
+  auto clampLever = [&](real beta) { return RimlsLever(beta, thickness, sampleSide); };
+  out.frameCoefs.resize(numVertices, Real3{});
   out.charted = chart &&
       scratch.ChartPoint(
           anchorPoint,
           MakeConstSpan(out.vertices),
           MakeConstSpan(out.weights),
+          MakeConstSpan(out.frameWeights),
           params,
           MakeSpan(out.alphas),
-          out.beta);
+          out.beta,
+          MakeSpan(out.frameCoefs),
+          out.frameRef);
   out.beta = clampLever(out.beta);
 
   // The distance is |d| - thickness on a two-sided surface: its derivatives take the side of d.
@@ -794,10 +851,27 @@ static bool ComputeRimlsStageStartJacobian(
   DynamicArray<real> alphasMinus(numVertices);
   real betaPlus = 0_r;
   real betaMinus = 0_r;
+  DynamicArray<Real3> coefsPlus(numVertices);
+  DynamicArray<Real3> coefsMinus(numVertices);
+  Real3 refPlus;
+  Real3 refMinus;
+  DynamicArray<real> frameWeightsPlus(numVertices);
+  DynamicArray<real> frameWeightsMinus(numVertices);
   auto chartAt = [&](Real3 const& at, DynamicArray<real> const& w, DynamicArray<real>& alphas,
-                     real& beta) {
+                     real& beta, DynamicArray<Real3>& coefs, Real3& ref,
+                     DynamicArray<real>& frameWeights) {
+    scratch.SpreadFrameWeights(
+        MakeConstSpan(out.vertices), MakeConstSpan(w), MakeSpan(frameWeights));
     if (!scratch.ChartPoint(
-            at, MakeConstSpan(out.vertices), MakeConstSpan(w), params, MakeSpan(alphas), beta)) {
+            at,
+            MakeConstSpan(out.vertices),
+            MakeConstSpan(w),
+            MakeConstSpan(frameWeights),
+            params,
+            MakeSpan(alphas),
+            beta,
+            MakeSpan(coefs),
+            ref)) {
       std::fill(alphas.begin(), alphas.end(), 0_r);
       beta = 0_r;
     }
@@ -807,11 +881,27 @@ static bool ComputeRimlsStageStartJacobian(
     out.dAlphas.resize_noinit(numVertices * numColumns);
     out.dBeta.resize_noinit(numColumns);
     out.dAlphasAnchor.resize_noinit(numVertices * kSpaceDim3);
+    out.dFrameCoefs.resize_noinit(numVertices * numColumns);
+    out.dFrameRef.resize_noinit(numColumns);
     for (int c = 0; c < kSpaceDim3; ++c) {
       Real3 delta = {};
       delta[c] = h;
-      chartAt(anchorPoint + delta, out.weights, alphasPlus, betaPlus);
-      chartAt(anchorPoint - delta, out.weights, alphasMinus, betaMinus);
+      chartAt(
+          anchorPoint + delta,
+          out.weights,
+          alphasPlus,
+          betaPlus,
+          coefsPlus,
+          refPlus,
+          frameWeightsPlus);
+      chartAt(
+          anchorPoint - delta,
+          out.weights,
+          alphasMinus,
+          betaMinus,
+          coefsMinus,
+          refMinus,
+          frameWeightsMinus);
       for (int k = 0; k < numVertices; ++k) {
         out.dAlphasAnchor[k * kSpaceDim3 + c] = (0.5_r / h) * (alphasPlus[k] - alphasMinus[k]);
       }
@@ -854,24 +944,54 @@ static bool ComputeRimlsStageStartJacobian(
       if (out.charted) {
         // The chart at the fixed anchor point, of the perturbed weights and surface.
         if (variable == 0) {
-          chartAt(anchorPoint, weightsPlus, alphasPlus, betaPlus);
-          chartAt(anchorPoint, weightsMinus, alphasMinus, betaMinus);
+          chartAt(
+              anchorPoint,
+              weightsPlus,
+              alphasPlus,
+              betaPlus,
+              coefsPlus,
+              refPlus,
+              frameWeightsPlus);
+          chartAt(
+              anchorPoint,
+              weightsMinus,
+              alphasMinus,
+              betaMinus,
+              coefsMinus,
+              refMinus,
+              frameWeightsMinus);
         } else {
           int const vertex = out.vertices[variable - 1];
           Real3 const position = scratch.Positions()[vertex];
           Real3 moved = position;
           moved[c] = position[c] + h;
           scratch.SetPosition(vertex, moved);
-          chartAt(anchorPoint, weightsPlus, alphasPlus, betaPlus);
+          chartAt(
+              anchorPoint,
+              weightsPlus,
+              alphasPlus,
+              betaPlus,
+              coefsPlus,
+              refPlus,
+              frameWeightsPlus);
           moved[c] = position[c] - h;
           scratch.SetPosition(vertex, moved);
-          chartAt(anchorPoint, weightsMinus, alphasMinus, betaMinus);
+          chartAt(
+              anchorPoint,
+              weightsMinus,
+              alphasMinus,
+              betaMinus,
+              coefsMinus,
+              refMinus,
+              frameWeightsMinus);
           scratch.SetPosition(vertex, position);
         }
         for (int k = 0; k < numVertices; ++k) {
           out.dAlphas[k * numColumns + column] = scale * (alphasPlus[k] - alphasMinus[k]);
+          out.dFrameCoefs[k * numColumns + column] = scale * (coefsPlus[k] - coefsMinus[k]);
         }
         out.dBeta[column] = scale * (betaPlus - betaMinus);
+        out.dFrameRef[column] = scale * (refPlus - refMinus);
       }
       out.dDistance[column] = side * scale * (distancePlus - distanceMinus);
       out.dGrad[column] = side * scale * (gradPlus - gradMinus);
@@ -976,9 +1096,10 @@ static void ComputeRimlsStageStartJacobians(entt::registry& reg, entt::entity e)
 
 // The terms of the chart of a charted contact in the gradient of yBar · D, with D = X(P) - X(P0)
 // the move of its charted point in the step (see RimlsChartedMaterialPoint), through the chart
-// (α, β) and the weights w of the frame normal: per column of the stage-start derivatives, at fixed
-// anchor point (outColumns), and wrt the anchor point (outAnchor). Without the explicit dependence
-// of X(P0) on the stage-start vertices (see AddChartedJacobianAdjoint).
+// (α, β), its frame (c, g) and the weights w of the blended normal in it: per column of the
+// stage-start derivatives, at fixed anchor point (outColumns), and wrt the anchor point
+// (outAnchor). Without the explicit dependence of X(P0) on the stage-start vertices (see
+// AddChartedJacobianAdjoint).
 static void ChartAdjoint(
     CRimlsCollider const& collider,
     RimlsStageStartJacobian const& jacobian,
@@ -991,46 +1112,92 @@ static void ChartAdjoint(
   int const numColumns = jacobian.NumColumns();
   Span<int const> const vertices = MakeConstSpan(jacobian.vertices);
   Span<real const> const weights = MakeConstSpan(jacobian.weights);
-  Real3 m;
-  Real3 m0;
-  real length = 0_r;
-  real length0 = 0_r;
-  std::ignore = collider.mesh.FrameNormal(vertices, weights, m, length);
-  std::ignore = collider.meshStageStart.FrameNormal(vertices, weights, m0, length0);
-  // yBar · ∂D/∂α_k, yBar · ∂D/∂β, and yBar · ∂D/∂w_k through the frame normals:
-  // ∂m/∂w_k = (I - m mᵀ) n_k / |U|.
-  real const yDotDm = Dot(yBar, m - m0);
-  Span<Real3 const> const normals = collider.mesh.Normals();
-  Span<Real3 const> const normals0 = collider.meshStageStart.Normals();
+  Span<real const> const frameWeights = MakeConstSpan(jacobian.frameWeights);
+  Span<Real3 const> const coefs = MakeConstSpan(jacobian.frameCoefs);
+  // yBar · ∂D/∂α_k, yBar · ∂D/∂β, and yBar · ∂D/∂c_k, yBar · ∂D/∂g and yBar · ∂D/∂w_k through the
+  // frame normals (see rimls::RimlsMesh::ChartFrame), with m = w / |w|, w = cof(A) g + ρ U,
+  // ρ = ε ‖A‖², U = Σ_k w_k n_k: yBar · ∂m/∂w = z, z = (I - m mᵀ) yBar / |w|, then
+  // yBar · ∂m/∂c_k[i] = (W_iᵀ z + 2 ε (z · U) a_i) · (p_k - p̄), yBar · ∂m/∂g_i = z · cof(A) e_i
+  // and yBar · ∂m/∂w_k = ρ z · n_k, on each surface. The frame weights f_k enter A through c_k
+  // only: p̄ = Σ_k f_k p_k drops out of it, as Σ_k c_k = 0.
+  struct FrameAdjoint {
+    Real3 normal;
+    std::array<Real3, 3> u = {};
+    Real3 dRef = {};
+    Real3 mean = {};
+    Real3 dNormals = {}; // ρ z
+  };
+  auto frameAdjoint = [&](rimls::RimlsMesh const& mesh) {
+    FrameAdjoint out;
+    real length = 0_r;
+    if (!mesh.ChartFrameNormal(
+            vertices, weights, frameWeights, coefs, jacobian.frameRef, out.normal, length)) {
+      return out;
+    }
+    std::array<Real3, 3> const a = mesh.ChartFrameColumns(vertices, frameWeights, coefs);
+    Real3 const z = (yBar - Dot(out.normal, yBar) * out.normal) / length;
+    Real3 const& g = jacobian.frameRef;
+    for (int i = 0; i < kSpaceDim3; ++i) {
+      int const i1 = (i + 1) % kSpaceDim3;
+      int const i2 = (i + 2) % kSpaceDim3;
+      // W_i δ = g_i1 a_i2 × δ - g_i2 a_i1 × δ, so W_iᵀ z = g_i1 z × a_i2 - g_i2 z × a_i1.
+      out.u[i] = g[i1] * Cross(z, a[i2]) - g[i2] * Cross(z, a[i1]);
+      out.dRef[i] = Dot(z, Cross(a[i1], a[i2]));
+    }
+    Real3 blended = {};
+    for (int k = 0; k < numVertices; ++k) {
+      out.mean += frameWeights[k] * mesh.Positions()[vertices[k]];
+      blended += weights[k] * mesh.Normals()[vertices[k]];
+    }
+    real const eps = rimls::kChartFrameNormalBlend;
+    real const zDotU = Dot(z, blended);
+    for (int i = 0; i < kSpaceDim3; ++i) {
+      out.u[i] += (2_r * eps * zDotU) * a[i];
+    }
+    out.dNormals = eps * (NormSqr(a[0]) + NormSqr(a[1]) + NormSqr(a[2])) * z;
+    return out;
+  };
+  FrameAdjoint const current = frameAdjoint(collider.mesh);
+  FrameAdjoint const stageStart = frameAdjoint(collider.meshStageStart);
+  real const yDotDm = Dot(yBar, current.normal - stageStart.normal);
   outColumns.clear();
   outColumns.resize(numColumns, 0_r);
   outAnchor = jacobian.dBetaAnchor * yDotDm;
+  Span<Real3 const> const positions = collider.mesh.Positions();
+  Span<Real3 const> const positions0 = collider.meshStageStart.Positions();
   for (int k = 0; k < numVertices; ++k) {
     int const vertex = vertices[k];
     real const yDotMove = Dot(
         yBar,
         collider.VertexPosition(displacements, vertex) -
             collider.VertexPosition(displacementsStageStart, vertex));
-    real yDotDw = 0_r;
-    if (length > 0_r && length0 > 0_r) {
-      Real3 const n = normals[vertex];
-      Real3 const n0 = normals0[vertex];
-      yDotDw = jacobian.beta *
-          (Dot(yBar, n - Dot(m, n) * m) / length - Dot(yBar, n0 - Dot(m0, n0) * m0) / length0);
+    Real3 gradCoef;
+    for (int i = 0; i < kSpaceDim3; ++i) {
+      gradCoef[i] = jacobian.beta *
+          (Dot(current.u[i], positions[vertex] - current.mean) -
+           Dot(stageStart.u[i], positions0[vertex] - stageStart.mean));
     }
     Span<real const> const dAlpha =
         MakeConstSpan(jacobian.dAlphas).subspan(static_cast<size_t>(k * numColumns), numColumns);
+    Span<Real3 const> const dCoef = MakeConstSpan(jacobian.dFrameCoefs)
+                                        .subspan(static_cast<size_t>(k * numColumns), numColumns);
     Span<real const> const dWeight =
         MakeConstSpan(jacobian.dWeights).subspan(static_cast<size_t>(k * numColumns), numColumns);
+    real const gradWeight = jacobian.beta *
+        (Dot(current.dNormals, collider.mesh.Normals()[vertex]) -
+         Dot(stageStart.dNormals, collider.meshStageStart.Normals()[vertex]));
     for (int column = 0; column < numColumns; ++column) {
-      outColumns[column] += yDotMove * dAlpha[column] + yDotDw * dWeight[column];
+      outColumns[column] += yDotMove * dAlpha[column] + Dot(gradCoef, dCoef[column]) +
+          gradWeight * dWeight[column];
     }
     for (int c = 0; c < kSpaceDim3; ++c) {
       outAnchor[c] += yDotMove * jacobian.dAlphasAnchor[k * kSpaceDim3 + c];
     }
   }
+  Real3 const gradRef = jacobian.beta * (current.dRef - stageStart.dRef);
   for (int column = 0; column < numColumns; ++column) {
-    outColumns[column] += yDotDm * jacobian.dBeta[column];
+    outColumns[column] +=
+        yDotDm * jacobian.dBeta[column] + Dot(gradRef, jacobian.dFrameRef[column]);
   }
 }
 
@@ -1049,8 +1216,11 @@ static void AddChartedJacobianAdjoint(
   mesh.ChartedJacobians(
       MakeConstSpan(jacobian.vertices),
       MakeConstSpan(jacobian.weights),
+      MakeConstSpan(jacobian.frameWeights),
       MakeConstSpan(jacobian.alphas),
       jacobian.beta,
+      MakeConstSpan(jacobian.frameCoefs),
+      jacobian.frameRef,
       vertices,
       jacs);
   for (int v = 0; v < isize(vertices); ++v) {
@@ -1076,6 +1246,7 @@ void RimlsChartedAnchorSolveTerms(
     std::array<Real3, 3>& outDJacMoveDAnchor) {
   Span<int const> const vertices = MakeConstSpan(jacobian.vertices);
   Span<real const> const weights = MakeConstSpan(jacobian.weights);
+  Span<real const> const frameWeights = MakeConstSpan(jacobian.frameWeights);
   auto muAt = [&](int vertex) {
     int const offset = kSpaceDim3 * collider.VertexNode(vertex);
     return Real3{mu[offset], mu[offset + 1], mu[offset + 2]};
@@ -1083,8 +1254,17 @@ void RimlsChartedAnchorSolveTerms(
   thread_local DynamicArray<int> jacVertices;
   thread_local DynamicArray<NdArray<real, 3, 3>> jacs;
   // Σ_j K_j mu_j, and the move of the frame normal dm[mu] = Σ_j ∂m/∂p_j mu_j.
+  Span<Real3 const> const coefs = MakeConstSpan(jacobian.frameCoefs);
   collider.mesh.ChartedJacobians(
-      vertices, weights, MakeConstSpan(jacobian.alphas), jacobian.beta, jacVertices, jacs);
+      vertices,
+      weights,
+      frameWeights,
+      MakeConstSpan(jacobian.alphas),
+      jacobian.beta,
+      coefs,
+      jacobian.frameRef,
+      jacVertices,
+      jacs);
   outJacMove = {};
   for (int v = 0; v < isize(jacVertices); ++v) {
     Real3 const m = muAt(jacVertices[v]);
@@ -1096,7 +1276,15 @@ void RimlsChartedAnchorSolveTerms(
   zeroAlphas.clear();
   zeroAlphas.resize(isize(vertices), 0_r);
   collider.mesh.ChartedJacobians(
-      vertices, weights, MakeConstSpan(zeroAlphas), 1_r, jacVertices, jacs);
+      vertices,
+      weights,
+      frameWeights,
+      MakeConstSpan(zeroAlphas),
+      1_r,
+      coefs,
+      jacobian.frameRef,
+      jacVertices,
+      jacs);
   Real3 normalMove = {};
   for (int v = 0; v < isize(jacVertices); ++v) {
     Real3 const m = muAt(jacVertices[v]);
@@ -1107,8 +1295,10 @@ void RimlsChartedAnchorSolveTerms(
   Real3 m;
   Real3 m0;
   real length = 0_r;
-  std::ignore = collider.mesh.FrameNormal(vertices, weights, m, length);
-  std::ignore = collider.meshStageStart.FrameNormal(vertices, weights, m0, length);
+  std::ignore = collider.mesh.ChartFrameNormal(
+      vertices, weights, frameWeights, coefs, jacobian.frameRef, m, length);
+  std::ignore = collider.meshStageStart.ChartFrameNormal(
+      vertices, weights, frameWeights, coefs, jacobian.frameRef, m0, length);
   for (int c = 0; c < kSpaceDim3; ++c) {
     outDMoveDAnchor[c] = jacobian.dBetaAnchor[c] * (m - m0);
     outDJacMoveDAnchor[c] = jacobian.dBetaAnchor[c] * normalMove;

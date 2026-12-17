@@ -80,7 +80,8 @@ namespace mochi {
  * columns 3 i to 3 i + 2, one per coordinate.
  */
 struct RimlsStageStartJacobian {
-  // The vertices, sorted.
+  // The vertices of the support at x and, if charted, of the frame of the material point (see
+  // rimls::RimlsMesh::FrameSupport), sorted.
   DynamicArray<int> vertices;
   // Weight of each vertex in the material point, zero for those not in it.
   DynamicArray<real> weights;
@@ -101,6 +102,14 @@ struct RimlsStageStartJacobian {
   DynamicArray<real> dBeta;
   DynamicArray<real> dAlphasAnchor;
   Real3 dBetaAnchor = {};
+  // The frame of the chart (see rimls::RimlsMesh::ChartFrame), with its weights, 1-to-1 with the
+  // vertices, and its derivatives at fixed A, per column as dWeights: of c_k in row k, and of the
+  // reference normal.
+  DynamicArray<real> frameWeights;
+  DynamicArray<Real3> frameCoefs;
+  Real3 frameRef = {};
+  DynamicArray<Real3> dFrameCoefs;
+  DynamicArray<Real3> dFrameRef;
 
   [[nodiscard]] int NumColumns() const {
     return kSpaceDim3 * (1 + isize(vertices));
@@ -371,29 +380,39 @@ void QueryRimlsCollider(
  * @brief The lever of the charted point of a contact (see RimlsChartedMaterialPoint), from the
  * height β of its anchor point above the stage-start frame of its material point, on a surface of
  * half thickness thickness: the height above the contact surface on the side of the sample (side,
- * see RimlsSampleSide), β - side thickness, if it has an anchor, and 0 if not, for which the point
- * is the foot of the sample on the contact surface. The reaction then acts on the contact surface,
- * offset along the frame normal by the depth of the anchor point below it: on a two-sided shell,
- * whose contact surface is far from its mid-surface, it leaves out the moment of the contact skin.
+ * see RimlsSampleSide), β - side thickness, with or without an anchor, so that creating an anchor
+ * does not move the lever. The reaction then acts on the contact surface, offset along the frame
+ * normal by the depth of the anchor point below it: on a two-sided shell, whose contact surface is
+ * far from its mid-surface, it leaves out the moment of the contact skin.
  */
-[[nodiscard]] real RimlsLever(real beta, bool anchored, real thickness, real side);
+[[nodiscard]] real RimlsLever(real beta, real thickness, real side);
 
 /**
  * @brief The side of the stage-start frame of a material point (see RimlsChartedMaterialPoint) that
  * the stage-start position of its sample is on: 1 above, along the frame normal, and -1 below. It
- * changes only where the sample crosses the blend of the material point, deep in a contact.
+ * changes only where the sample crosses the blend of the material point, deep in a contact. The
+ * vertices are those of the frame of the material point, with their weights in the material point
+ * and in the frame (see rimls::RimlsMesh::FrameSupport).
  */
 [[nodiscard]] real RimlsSampleSide(
     rimls::RimlsMesh const& meshStageStart,
     Real3 const& sample,
     Span<int const> vertices,
-    Span<real const> weights);
+    Span<real const> weights,
+    Span<real const> frameWeights);
 
 struct RimlsChartedMaterialPoint {
   Real3 blendStageStart = {};
   Real3 chartedStageStart = {};
+  // The vertices of the frame of the material point, with their weights in the material point and
+  // in the frame (see rimls::RimlsMesh::FrameSupport).
+  DynamicArray<int> vertices;
+  DynamicArray<real> weights;
+  DynamicArray<real> frameWeights;
   DynamicArray<real> alphas;
   real beta = 0_r;
+  DynamicArray<Real3> frameCoefs;
+  Real3 frameRef = {};
 
   /// @brief Charts the anchor point on the stage-start surface: the blend plus anchorRelative, or
   /// unanchoredPoint if null, with its lever (see RimlsLever) on a surface of half thickness
@@ -404,16 +423,21 @@ struct RimlsChartedMaterialPoint {
       Real3 const* anchorRelative,
       Real3 const& unanchoredPoint,
       real thickness,
-      Span<int const> vertices,
-      Span<real const> weights);
+      Span<int const> pointVertices,
+      Span<real const> pointWeights);
 
   /// @brief The material point on a surface.
-  [[nodiscard]] Real3 Position(
-      rimls::RimlsMesh const& mesh,
-      Span<int const> vertices,
-      Span<real const> weights) const {
+  [[nodiscard]] Real3 Position(rimls::RimlsMesh const& mesh) const {
     return blendStageStart +
-        (mesh.ChartedPosition(vertices, weights, MakeConstSpan(alphas), beta) - chartedStageStart);
+        (mesh.ChartedPosition(
+             MakeConstSpan(vertices),
+             MakeConstSpan(weights),
+             MakeConstSpan(frameWeights),
+             MakeConstSpan(alphas),
+             beta,
+             MakeConstSpan(frameCoefs),
+             frameRef) -
+         chartedStageStart);
   }
 };
 
@@ -506,10 +530,10 @@ bool AssembleRimlsStageStartGradient(
  *
  * For a charted contact (see RimlsStageStartJacobian::charted), p - p0 = x - x0 - (X(P) - X(P0))
  * instead, with X the charted point, at the anchor point A = x0 - z: the vertices move it by their
- * Jacobians K_j at either time, the chart and the weights of its frame normal depend on the
- * stage-start state, and the chart on A. The returned gradient wrt x0 includes that through A, and
- * outAnchorOffsetGrad gets that wrt the anchor offset z through A (zero otherwise). The surfaces
- * must hold the states of the step.
+ * Jacobians K_j at either time, the chart and its frame (see rimls::RimlsMesh::ChartFrame) depend
+ * on the stage-start state, and the chart on A. The returned gradient wrt x0 includes that through
+ * A, and outAnchorOffsetGrad gets that wrt the anchor offset z through A (zero otherwise). The
+ * surfaces must hold the states of the step.
  */
 [[nodiscard]] Real3 AddRimlsSlipAdjoint(
     CRimlsCollider const& collider,
