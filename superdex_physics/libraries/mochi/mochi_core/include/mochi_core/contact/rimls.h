@@ -21,7 +21,12 @@
 #include <mochi_core/utils/nd_array.h>
 #include <mochi_core/utils/span.h>
 
+#include <array>
+
 namespace mochi::rimls {
+
+/// Weight ε of the blended normal in the frame vector of a chart (see RimlsMesh::ChartFrame).
+inline constexpr real kChartFrameNormalBlend = 0.01_r;
 
 /**
  * @brief Parameters of the Robust Implicit Moving Least Squares (RIMLS)
@@ -61,6 +66,10 @@ struct RimlsParams {
   /// edgeFadeEnd turns the fade off.
   real edgeFadeBegin = 0_r;
   real edgeFadeEnd = 0_r;
+  /// Regularization ε of the chart of a material point (see @ref RimlsMesh::ChartPoint): the
+  /// tangential moment matrix of its vertices gains ε h² I, which bounds its inverse where the
+  /// vertices are nearly collinear.
+  real chartRegularization = 1e-3_r;
 };
 
 /**
@@ -267,6 +276,175 @@ class RimlsMesh {
    *
    * @return False if no candidate is within the support radius of x, or the gradient vanishes.
    */
+  /**
+   * @brief Charts a point near a material point (see @ref MaterialPoint) in local coordinates of the
+   * surface, from the vertices and weights w_j of the material point, on this surface: the shape
+   * functions α_j of a moving least squares fit with a linear basis in the tangent plane, and the
+   * height β along the frame normal m (see @ref ChartFrameNormal), so that
+   *
+   *   X(α, β) = Σ_j α_j p_j + β m
+   *
+   * reproduces the point on this surface, and moves it with the vertices on another: exactly with
+   * a rigid motion of the vertices, and with an affine motion in the plane of a flat support. With
+   * p̄ = Σ_j w_j p_j, T an orthonormal basis of the plane normal to m and
+   * C = Σ_j w_j Tᵀ (p_j - p̄)(p_j - p̄)ᵀ T + ε h² I (see RimlsParams::chartRegularization),
+   *
+   *   α_j = w_j (1 + (p_j - p̄)ᵀ T C⁻¹ Tᵀ (y - p̄)),   β = m · (y - Σ_j α_j p_j),
+   *
+   * which do not depend on the choice of T. The α_j sum to one; they may be negative. The frame of
+   * the chart (see @ref ChartFrame) is that of this surface, with the frame weights.
+   *
+   * @param[in] point The point y to chart.
+   * @param[in] vertices Vertices of the material point and of its frame (see @ref FrameSupport),
+   * sorted and unique.
+   * @param[in] weights Their weights in the material point, 1-to-1, which sum to one.
+   * @param[in] frameWeights Their weights in the frame, 1-to-1, which sum to one.
+   * @param[out] outAlphas α_j, 1-to-1 with the vertices.
+   * @param[out] outFrameCoefs The coefficients c_j of the frame, 1-to-1 with the vertices.
+   * @param[out] outFrameRef The reference normal g of the frame.
+   *
+   * @return False if the frame normal vanishes.
+   */
+  bool ChartPoint(
+      Real3 const& point,
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real const> frameWeights,
+      RimlsParams const& params,
+      Span<real> outAlphas,
+      real& outBeta,
+      Span<Real3> outFrameCoefs,
+      Real3& outFrameRef) const;
+
+  /**
+   * @brief Blended normal of a material point: m = U / |U|, U = Σ_j w_j n_j, with n_j the vertex
+   * normals of this surface. False, with m zero, if U vanishes.
+   */
+  bool FrameNormal(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Real3& outNormal,
+      real& outLength) const;
+
+  /**
+   * @brief The vertices and weights of the frame of a chart of a material point (see @ref
+   * ChartFrame). A material point on a shell may have only two vertices, on a line: then each
+   * vertex keeps half its weight and spreads the other half evenly over its neighbors, the other
+   * vertices of its triangles, if it has any, so that the affine fit of the frame has a plane. The
+   * share goes smoothly to zero as the fit of the material point alone gets a plane, which it
+   * then keeps. The weights of the material point, the frame weights, and the vertices, sorted
+   * and unique, are 1-to-1.
+   */
+  void FrameSupport(
+      Span<int const> vertices,
+      Span<real const> weights,
+      DynamicArray<int>& outVertices,
+      DynamicArray<real>& outWeights,
+      DynamicArray<real>& outFrameWeights) const;
+
+  /**
+   * @brief The frame weights of a material point (see @ref FrameSupport) within given vertices,
+   * sorted and unique, with the weights of the material point 1-to-1: the weights of the neighbors
+   * outside them are left out, and the others normalized.
+   */
+  void SpreadFrameWeights(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real> outFrameWeights) const;
+
+  /**
+   * @brief The frame of a chart on this surface, from the weights w_j of the material point and
+   * the frame weights f_j (see @ref FrameSupport): the coefficients c_j = f_j (p_j - p̄) of the
+   * vertices, with p̄ = Σ_j f_j p_j, and the reference normal g, the blended normal of the
+   * material point (see @ref FrameNormal). On a surface P, the frame normal of the chart (see
+   * @ref ChartFrameNormal) is that of the affine fit A(P) = Σ_j (p_j - p̄) c_jᵀ of the vertices:
+   * m = w / |w|, w = cof(A) g + ε ‖A‖² U, which a rotation of the vertices rotates, with
+   * U = Σ_j w_j n_j the blended normal of the material point on P and ε = kChartFrameNormalBlend:
+   * where the fit is degenerate (vertices on a line, without triangles), m is the blended normal.
+   * Through g and U, the frame depends on the vertices of the material point and their neighbors
+   * only. The other frame functions take the same weights. False if the blended normal vanishes.
+   */
+  bool ChartFrame(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real const> frameWeights,
+      Span<Real3> outCoefs,
+      Real3& outRef) const;
+
+  /// @brief The columns a_i = A e_i = Σ_j c_j[i] (p_j - p̄) of the affine fit of a frame (see
+  /// @ref ChartFrame) on this surface.
+  [[nodiscard]] std::array<Real3, 3> ChartFrameColumns(
+      Span<int const> vertices,
+      Span<real const> frameWeights,
+      Span<Real3 const> frameCoefs) const;
+
+  /// @brief Frame normal m = w / |w| of a frame (see @ref ChartFrame) on this surface, and |w|.
+  /// False, with m zero, if it vanishes.
+  bool ChartFrameNormal(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real const> frameWeights,
+      Span<Real3 const> frameCoefs,
+      Real3 const& frameRef,
+      Real3& outNormal,
+      real& outLength) const;
+
+  /// @brief Position X = Σ_j α_j p_j + β m on this surface of a point charted by @ref ChartPoint.
+  [[nodiscard]] Real3 ChartedPosition(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real const> frameWeights,
+      Span<real const> alphas,
+      real beta,
+      Span<Real3 const> frameCoefs,
+      Real3 const& frameRef) const;
+
+  /**
+   * @brief Jacobians of the position of a charted point (see @ref ChartedPosition) wrt the vertex
+   * positions, K_j = α_j I + β ∂m/∂p_j, with ∂m/∂p_j that of the frame normal (see @ref
+   * ChartFrame), through the affine fit and the vertex normals: nonzero on the vertices of the
+   * frame and their neighbors. They sum to zero but for the identity: a translation moves the
+   * point with it.
+   *
+   * @param[out] outVertices The vertices, sorted and unique.
+   * @param[out] outJacs K_j, 1-to-1, row-major.
+   */
+  void ChartedJacobians(
+      Span<int const> vertices,
+      Span<real const> weights,
+      Span<real const> frameWeights,
+      Span<real const> alphas,
+      real beta,
+      Span<Real3 const> frameCoefs,
+      Real3 const& frameRef,
+      DynamicArray<int>& outVertices,
+      DynamicArray<NdArray<real, 3, 3>>& outJacs) const;
+
+  /**
+   * @brief Like @ref EvaluateContact, with a material point that moves with the vertices by the
+   * Jacobians K_j, such as those of @ref ChartedJacobians, rather than with fixed weights. The
+   * Jacobian of the contact wrt vertex j is
+   *
+   *   M_j = (I - n gᵀ / (n·g)) K_j - n (∂d/∂p_j)ᵀ / (n·g),
+   *
+   * which is that of @ref EvaluateContact where K_j = w_j I.
+   *
+   * @param[in] pointVertices Vertices of the material point, sorted and unique.
+   * @param[in] pointJacs K_j, 1-to-1, row-major.
+   */
+  bool EvaluateContactWithPointJacobians(
+      Real3 const& x,
+      Span<int const> candidates,
+      RimlsParams const& params,
+      Span<int const> pointVertices,
+      Span<NdArray<real, 3, 3> const> pointJacs,
+      real& outDistance,
+      Real3& outGradX,
+      DynamicArray<int>& outVertexIndices,
+      DynamicArray<NdArray<real, 3, 3>>& outVertexJacs,
+      Real3 const* slipNormal = nullptr,
+      bool twoSided = false) const;
+
   bool EvaluateContact(
       Real3 const& x,
       Span<int const> candidates,
@@ -281,6 +459,12 @@ class RimlsMesh {
       bool twoSided = false) const;
 
  private:
+  // U = Σ_j w_j n_j.
+  [[nodiscard]] Double3 BlendedNormal(Span<int const> vertices, Span<real const> weights) const;
+  // The share of the weights of a material point that its vertices spread over their neighbors in
+  // its frame (see FrameSupport), from the flatness of its own affine fit.
+  [[nodiscard]] double SpreadFraction(Span<int const> vertices, Span<real const> weights) const;
+
   // Recomputes the normal of a vertex from the positions.
   void UpdateNormal(int vertex);
 

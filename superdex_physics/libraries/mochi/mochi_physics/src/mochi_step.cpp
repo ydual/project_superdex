@@ -33,6 +33,7 @@
 #include "mochi_pose_controller.h"
 #include "mochi_query.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_scene_profiler.h"
 #include "mochi_shell.h"
@@ -325,6 +326,22 @@ void mochi::PreStepIslandAsync(entt::registry& reg, CIslandDescendants const& de
   // restored root transform.
   bool const advanceStep = !reg.try_ctx<TagAssemblyPreserveHistory>();
 
+  // The friction anchors on a RIMLS collider are points in the local frame of the collider, which
+  // recentering rotates: remember the frames of the colliders to carry the anchors over below.
+  struct ColliderFrame {
+    entt::entity collider;
+    Quaternion rotation;
+  };
+  DynamicArray<ColliderFrame> colliderFrames;
+  if (advanceStep) {
+    for (auto e : descendants.actors) {
+      if (reg.all_of<CRimlsCollider>(e)) {
+        colliderFrames.push_back(
+            {e, reg.get<CRootTransform const>(e).worldFromLocal.GetRotation()});
+      }
+    }
+  }
+
   // Recenter only in islands that are about to be solved, so that a deformable actor's root
   // transform stays fixed from here until the next step and all of its state, contact data, and
   // queries share one local frame. Must come BEFORE anything reads the root transform.
@@ -364,6 +381,33 @@ void mochi::PreStepIslandAsync(entt::registry& reg, CIslandDescendants const& de
 
   // Wait for any scheduled tasks
   sem.Wait();
+
+  // An anchor point is a vector from the material point of its contact, so that only the rotation
+  // of the frame changes it. The anchors in use this step are the active ones (see
+  // PrepareFrictionAnchors); those of the next step are rebuilt at the end of this one.
+  for (ColliderFrame const& frame : colliderFrames) {
+    Quaternion const newFromOld =
+        Conjugate(reg.get<CRootTransform const>(frame.collider).worldFromLocal.GetRotation()) *
+        frame.rotation;
+    Real3 axis = {};
+    real angle = 0_r;
+    newFromOld.ToAxisAngle(&axis, &angle);
+    if (angle == 0_r) {
+      continue;
+    }
+    auto const colliderId = entt::to_integral(frame.collider);
+    for (auto e : descendants.actors) {
+      auto* active = reg.try_get<CFrictionAnchors<AnchorSet::Active>>(e);
+      if (!active) {
+        continue;
+      }
+      for (FrictionAnchor& anchor : active->anchors) {
+        if (anchor.collider == colliderId) {
+          anchor.point = newFromOld * anchor.point;
+        }
+      }
+    }
+  }
 }
 
 /**
