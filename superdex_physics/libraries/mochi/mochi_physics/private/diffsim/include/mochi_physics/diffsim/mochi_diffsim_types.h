@@ -40,6 +40,7 @@ struct BackPropagationSolverParams {
   NonLinearSolverConvergenceMode outerSolverConvergenceMode =
       NonLinearSolverConvergenceMode::Global;
   real innerSolverAbsTol = 1e-10_r;
+  bool useDirectInnerSolver = false;
   real epsFiniteDiff = kDefaultBackPropagationEpsFiniteDiff;
   bool validateFiniteDiff = false;
 };

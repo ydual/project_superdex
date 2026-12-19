@@ -39,6 +39,11 @@ class BackPropagationSolverParams:
     """Convergence-checking mode for the outer solver."""
     inner_solver_abs_tol: float
     """Absolute convergence tolerance for the inner (linear) solver."""
+    use_direct_inner_solver: bool
+    """Precondition the outer solver with a sparse LDLt factorization of the
+    approximate Hessian, factored once per step and reused by every outer
+    iteration, instead of an iterative inner solve to innerSolverAbsTol.
+    """
     eps_finite_diff: float
     """Finite-difference step size used for Hessian-vector products in the adjoint
     solve.
@@ -60,6 +65,7 @@ class BackPropagationSolverParams:
         outer_solver_rel_tol: float = ...,
         outer_solver_convergence_mode: mochi_physics.NonLinearSolverConvergenceMode | int = ...,
         inner_solver_abs_tol: float = ...,
+        use_direct_inner_solver: bool = ...,
         eps_finite_diff: float = ...,
         validate_finite_diff: bool = ...,
     ) -> None: ...

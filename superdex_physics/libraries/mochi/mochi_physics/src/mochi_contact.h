@@ -18,6 +18,7 @@
 
 #include "mochi_active_collisions.h"
 #include "mochi_common_components.h"
+#include "mochi_contact_anchors.h"
 #include "mochi_contact_pair_params.h"
 #include "mochi_discretization_components.h"
 #include "mochi_ecs.h"
@@ -784,6 +785,8 @@ using ContactAssemblyRegWith = ecs::PartialRegistry<
     CFemSurfaceDiscretization const,
     TagStaticActor const,
     TagRigidActor const,
+    TagDeformableFrictionAnchors const,
+    TagRimlsSelfContact const,
     TagShellActor const,
     TagUseDeformableContactSkin const,
     TagRodActor const,
@@ -1113,11 +1116,12 @@ inline bool ValidCollidingNormals(ContactAssemblyReg const& reg, entt::entity co
 }
 
 // Evaluation configuration of the contacts of a colliding actor with a collider, from that of the
-// colliding actor: elasto-plastic friction if the scene allows it, the collider keeps friction
-// anchors, and the pair prefers it (pairParams, from GetContactPairParams).
+// colliding actor: elasto-plastic friction if the scene allows it, the pair keeps friction anchors
+// (see HasFrictionAnchors), and it prefers it (pairParams, from GetContactPairParams).
 [[nodiscard]] ContactEvalConfig MakeContactEvalConfigForCollider(
     ContactEvalConfig config,
     ContactAssemblyReg reg,
+    entt::entity colliding,
     entt::entity collider,
     ContactParams const& pairParams);
 

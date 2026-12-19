@@ -32,6 +32,7 @@
 #include "mochi_joint_friction.h"
 #include "mochi_point_cloud_contact.h"
 #include "mochi_rigid.h"
+#include "mochi_rimls_contact.h"
 #include "mochi_rod.h"
 #include "mochi_rom_jacobian.h"
 #include "mochi_scene_profiler.h"
@@ -748,8 +749,13 @@ void mochi::solver::AssembleIslandPipeline(
   TaskSemaphore startOtherAssemblySemaphore;
   bool hasSolutionChanged = problem.HasSolutionChangedSinceLastAssembly();
   if (hasSolutionChanged) {
+    // Collision detection, which marks the async contact of each actor up to date, runs only for
+    // the targets that contact depends on (see UpdateDerivedStateBeforeAssembly). Back-propagation
+    // also assembles other targets, for which the contact assembly then has nothing to wait for.
+    bool const detectsContact =
+        IsAssemblyNeeded(StateDependency::FirstOrder, false /*inputDependency*/, params.gradTarget);
     for (auto e : descendants.actors) {
-      if (reg.all_of<TagUseContact>(e)) {
+      if (detectsContact && reg.all_of<TagUseContact>(e)) {
         if (auto* comp = reg.try_get<CActorAsyncContactSemaphore>(e)) {
           MOCHI_ASSERT(
               comp->asyncContactUpToDate->IsDone(),
@@ -1079,6 +1085,7 @@ static void PostLastStageLocalPipeline(
   if (AllowsElastoPlasticFriction(reg.ctx<CSimulationParams const>())) {
     ParallelForEach("UpdateFrictionAnchors", descendants.actors, 1, [&](entt::entity e) {
       ecs::TryInvokeOnEntity(&AdvanceFrictionAnchorOffsets, reg, e);
+      RebaseRimlsFrictionAnchors(reg, e);
       ecs::TryInvokeOnEntity(&UpdateFrictionAnchors, reg, e);
     });
   }

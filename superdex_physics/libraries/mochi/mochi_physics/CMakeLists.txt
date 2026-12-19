@@ -126,6 +126,37 @@ if (MOCHI_BUILD_TESTS)
 endif ()
 
 #-----------------------------------------------------------------------------
+# Experiment drivers (mochi_physics_examples)
+#
+# The deformable-contact example scenes and the differentiable bunny experiments described in
+# examples/README.md. Opt-in and not registered with CTest: the runs take minutes to hours.
+#-----------------------------------------------------------------------------
+if (MOCHI_BUILD_EXAMPLES)
+    if (NOT MOCHI_BUILD_TESTS)
+        message(FATAL_ERROR "MOCHI_BUILD_EXAMPLES needs MOCHI_BUILD_TESTS=ON (the drivers use the test fixtures).")
+    endif ()
+    if (NOT MOCHI_USE_DOUBLE_PRECISION)
+        message(WARNING "MOCHI_BUILD_EXAMPLES: the experiments are written for MOCHI_USE_DOUBLE_PRECISION=ON; "
+            "in single precision mochi_physics_examples builds but contains no experiments.")
+    endif ()
+
+    mochi_add_executable(mochi_physics_examples ${CMAKE_CURRENT_SOURCE_DIR}/examples/src)
+    target_sources(mochi_physics_examples PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/mochi_physics_test_fixture.cpp)
+    target_include_directories(mochi_physics_examples PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test
+        ${CMAKE_CURRENT_SOURCE_DIR}/private/diffsim/test)
+    target_link_libraries(mochi_physics_examples PRIVATE
+        gtest mochi_physics mochi_diffsim_headers marl EnTT)
+
+    if (TARGET mochi_physics_static)
+        mochi_remove_link_library(mochi_physics_examples mochi_physics)
+        target_link_libraries(mochi_physics_examples PRIVATE mochi_physics_static)
+    endif ()
+endif ()
+
+#-----------------------------------------------------------------------------
 # Benchmarks
 #-----------------------------------------------------------------------------
 if (MOCHI_BUILD_BENCHMARKS)

@@ -330,9 +330,12 @@ void SetupActiveCollisionNormals(
     CActiveCollisions<kIsSync, TimeStep::Current>& activeCollisions);
 
 // Compute the contact Jacobians as colliding actor
+// Compute the contact Jacobians as colliding actor. At stage start, they map to the collider space
+// of the stage-start contacts.
 void SetupCollidingJacobiansImpl(
     TransformRT const& state,
     TransformRT const& transform,
+    bool stageStart,
     CDofOffset const& dofOffset,
     CContactSamples<TimeStep::Current> const& samples,
     CCollJacs<CollRole::Colliding>& outJacobians,
@@ -354,14 +357,17 @@ MOCHI_FORCE_INLINE void SetupCollidingJacobians(
       state.value,
       kTimeStep == TimeStep::Current ? transform.worldFromLocal
                                      : transform.worldFromLocalStageStart,
+      kTimeStep == TimeStep::StageStart,
       dofOffset,
       samples,
       outJacobians);
 }
 
-// Compute the contact Jacobians as collider actor
+// Compute the contact Jacobians as collider actor. At stage start, they map the stage-start state to
+// the stage-start contact positions.
 void SetupColliderJacobiansImpl(
     TransformRT const& state,
+    bool stageStart,
     CDofOffset const& dofOffset,
     CRigidBodyInertia const& rigidInertia,
     CCollJacs<CollRole::Collider>& outJacobians,
@@ -377,7 +383,8 @@ MOCHI_FORCE_INLINE void SetupColliderJacobians(
     CDofOffset const& dofOffset,
     CRigidBodyInertia const& rigidInertia,
     CCollJacs<CollRole::Collider>& outJacobians) {
-  SetupColliderJacobiansImpl(state.value, dofOffset, rigidInertia, outJacobians);
+  SetupColliderJacobiansImpl(
+      state.value, kTimeStep == TimeStep::StageStart, dofOffset, rigidInertia, outJacobians);
 }
 
 /*

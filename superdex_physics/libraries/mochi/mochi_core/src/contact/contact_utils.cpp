@@ -64,6 +64,13 @@ static void ApplyColliderWeightsToCollisionResponse(
     if (assemDForceAnchor) {
       outResponse.dforceAnchor[s] *= colliderWeight;
     }
+    if (assemForce && isize(outResponse.dEnergyDGradStageStart) > s) {
+      outResponse.dEnergyDDistanceStageStart[s] *= colliderWeight;
+      outResponse.dEnergyDGradStageStart[s] *= colliderWeight;
+      if (isize(outResponse.dEnergyDNormalCollidingStageStart) > s) {
+        outResponse.dEnergyDNormalCollidingStageStart[s] *= colliderWeight;
+      }
+    }
   }
 }
 
@@ -115,6 +122,13 @@ void mochi::ComputeCollisionResponseRange(
           contactQuery.anchorOffset.size() == contactQuery.sampleIndices.size(),
       "Elasto-plastic friction requires anchor offsets");
 
+  // The stage-start energy gradients, if requested.
+  bool const assemStageStart = kGradTarget == GradTarget::Previous && assemForce &&
+      isize(outResponse.dEnergyDGradStageStart) == isize(contactQuery.sampleIndices) &&
+      isize(outResponse.dEnergyDDistanceStageStart) == isize(contactQuery.sampleIndices);
+  bool const assemNormalCollidingStageStart = assemStageStart &&
+      isize(outResponse.dEnergyDNormalCollidingStageStart) == isize(contactQuery.sampleIndices);
+
   // Compute the contact response of all contact samples, in batches to improve performance.
   for (int s = pointRange.Min(); s <= pointRange.Max(); s += kCollResponseBatchSize) {
     int const numPoints = Min(pointRange.Max() - s + 1, kCollResponseBatchSize);
@@ -151,7 +165,14 @@ void mochi::ComputeCollisionResponseRange(
           outNonPotential ? MakeSpan(outNonPotential->force).subspan(s, N) : Span<Real3>{},        \
           assemDForceAnchor ? MakeSpan(outResponse.dforceAnchor).subspan(s, N)                     \
                             : Span<VSymMatrix3x3r>{},                                              \
-          outTrustMargin);                                                                         \
+          outTrustMargin,                                                                          \
+          assemStageStart ? MakeSpan(outResponse.dEnergyDDistanceStageStart).subspan(s, N)         \
+                          : Span<real>{},                                                          \
+          assemStageStart ? MakeSpan(outResponse.dEnergyDGradStageStart).subspan(s, N)             \
+                          : Span<Real3>{},                                                         \
+          assemNormalCollidingStageStart                                                           \
+              ? MakeSpan(outResponse.dEnergyDNormalCollidingStageStart).subspan(s, N)              \
+              : Span<Real3>{});                                                                    \
     }                                                                                              \
     break;
 
@@ -288,14 +309,18 @@ void mochi::AdvanceAnchorOffsetsVjp(
     ContactDetectionResult const& contactQuery,
     ContactParams const& params,
     ContactEvalConfig const& config,
-    Span<Real3> inOutAdjoint) {
+    Span<Real3> inOutAdjoint,
+    Span<Real3> outSdfGradAdjoint) {
   MOCHI_PROFILE_SCOPE();
   MOCHI_ASSERT_VERBOSE(isize(inOutAdjoint) == isize(contactQuery.sampleIndices));
+  MOCHI_ASSERT_VERBOSE(
+      outSdfGradAdjoint.empty() || outSdfGradAdjoint.size() == inOutAdjoint.size());
   ForEachAnchorAdvanceBatch(
       contactQuery, params, config, [&](auto batchSize, int s, auto const&... inputs) {
         int constexpr N = decltype(batchSize)::value;
         ComputeBatchAnchorOffsetsVjp<N>(
             inOutAdjoint.subspan(s, N),
+            outSdfGradAdjoint.empty() ? Span<Real3>{} : outSdfGradAdjoint.subspan(s, N),
             MakeConstSpan(contactQuery.anchorOffset).subspan(s, N),
             inputs...);
       });

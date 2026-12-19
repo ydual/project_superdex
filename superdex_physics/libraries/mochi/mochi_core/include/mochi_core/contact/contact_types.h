@@ -117,6 +117,69 @@ struct ColliderJacDofs {
       {}; // Indices of the dofs (local to the actor, not global to the sim)
 };
 
+/**
+ * @brief Variable-width counterpart of an array of @ref ColliderJacDofs, for deformable colliders
+ * whose contacts depend on more DoFs than ColliderJacDofs holds (e.g. RIMLS surfaces, where a
+ * contact depends on every vertex in the support of the query point). Each row is one contact.
+ */
+struct WideColliderJacDofs {
+  // PERFORMANCE: All arrays should contain POD types for fast resize and clear.
+
+  /// Row offsets into inds and jac, of size NumRows() + 1, or empty when there are no rows.
+  DynamicArray<int> offsets = {};
+  /// DoF indices (local to the actor), increasing within a row.
+  DynamicArray<int> inds = {};
+  /// Jacobian of the world position of the collider's material point wrt each DoF in inds.
+  DynamicArray<Vec4r> jac = {};
+
+  [[nodiscard]] bool empty() const {
+    return offsets.size() <= 1;
+  }
+
+  [[nodiscard]] int NumRows() const {
+    return offsets.empty() ? 0 : static_cast<int>(offsets.size()) - 1;
+  }
+
+  [[nodiscard]] int RowSize(int row) const {
+    return offsets[row + 1] - offsets[row];
+  }
+
+  [[nodiscard]] int MaxRowSize() const {
+    int maxSize = 0;
+    for (int row = 0; row < NumRows(); ++row) {
+      maxSize = RowSize(row) > maxSize ? RowSize(row) : maxSize;
+    }
+    return maxSize;
+  }
+
+  [[nodiscard]] Span<int const> RowInds(int row) const {
+    return {inds.data() + offsets[row], static_cast<size_t>(RowSize(row))};
+  }
+
+  [[nodiscard]] Span<Vec4r const> RowJac(int row) const {
+    return {jac.data() + offsets[row], static_cast<size_t>(RowSize(row))};
+  }
+
+  /// @brief Appends a row. rowInds and rowJac are 1-to-1.
+  void AppendRow(Span<int const> rowInds, Span<Vec4r const> rowJac) {
+    MOCHI_ASSERT_VERBOSE(rowInds.size() == rowJac.size());
+    if (offsets.empty()) {
+      offsets.push_back(0);
+    }
+    for (size_t i = 0; i < rowInds.size(); ++i) {
+      inds.push_back(rowInds[i]);
+      jac.push_back(rowJac[i]);
+    }
+    offsets.push_back(static_cast<int>(inds.size()));
+  }
+
+  void clear() {
+    offsets.clear();
+    inds.clear();
+    jac.clear();
+  }
+};
+
 /*
   Parameters for contact detection
 */
