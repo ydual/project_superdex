@@ -96,6 +96,11 @@ class DeformableContact : public test::MochiSceneTestBase {
     auto sp = _scene->GetSolverParams();
     sp.nonLinearSolver.maxIter = int(Env("NLMAXIT", 100));
     sp.nonLinearSolver.absTol = real(Env("ABSTOL", 1e-6));
+    // EXACTFRIC: the exact Hessian of the friction saturation instead of the fitted quadratic one,
+    // which is the library's default. The projection of the Hessian to PSD stays on.
+    if (std::getenv("EXACTFRIC")) {
+      sp.experimentalEval.fittedSaturationHessian.contactFriction = false;
+    }
     _scene->SetSolverParams(sp, test::ExpectOK{});
   }
   std::vector<Actor*> _actors;

@@ -103,8 +103,8 @@ mesh's boundary is not a closed surface. Nothing else warns.
 
 All scenes use:
 
-- **Time stepping:** backward Euler, Newton capped at 100 iterations (`NLMAXIT`), absolute
-  tolerance `ABSTOL` = 1e-6, gravity 9.81 m/s².
+- **Time stepping:** backward Euler, Newton capped at 100 iterations (`NLMAXIT`; 150 in
+  `stack_slide`), absolute tolerance `ABSTOL` = 1e-6, gravity 9.81 m/s².
 - **Soft bodies:** Neo-Hookean, ν = 0.3, 1000 kg/m³. Each has an IMLS collider of radius 2.5 cells
   of its grid, with the library's default penalty unless `PEN` is set.
 - **Cloth:** shells made with `ShellMaterialParamsFrom3dIsotropic` (ν = 0.3) and penalty 1e7
@@ -115,6 +115,10 @@ All scenes use:
 - **Friction:** elasto-plastic anchor friction, unless `VELFRIC` asks for velocity-regularized
   friction. Between two bodies the coefficient is the geometric mean of their μ; the ground has
   μ = 0.5.
+- **Friction Hessian:** `EXACTFRIC=1`, set for every scene by `run_experiments.sh`, gives Newton the
+  exact Hessian of the friction saturation, still projected to PSD. Without it the library's default
+  applies, the Hessian of a fitted quadratic, which needs more iterations here (see the results).
+  The bunny runs always use the exact one.
 
 Every run prints:
 
@@ -128,30 +132,31 @@ Every run prints:
 | Name | Scene and settings (beyond the defaults above) |
 | --- | --- |
 | `trampoline` | Ball (r 6 cm, 6³ cells, E 50 kPa), its centre 20 cm above the cloth, dropped onto a 0.6 m cloth (24×24, E 100 kPa, 2 mm thick, 500 kg/m³) pinned along its edges, 0.3 m above the ground. μ 0.3. Velocity friction. dt 5 ms, 300 steps. |
-| `stack_hold`, `stack_slide` | Two 8 cm soft blocks (4³ cells, E 100 and 30 kPa), 6 mm apart, on a pinned soft slab (0.5×0.05×0.3 m, 20×2×12 cells, E 100 kPa). Gravity tilted by atan(0.15) = 8.5°. μ 0.5 (blocks hold) or 0.1 (they slide). dt 10 ms, 200 steps. |
+| `stack_hold`, `stack_slide` | Two 8 cm soft blocks (4³ cells, E 100 and 30 kPa), 6 mm apart, on a pinned soft slab (0.5×0.05×0.3 m, 20×2×12 cells, E 100 kPa). Gravity tilted by atan(0.15) = 8.5°. μ 0.5 (blocks hold) or 0.1 (they slide). dt 10 ms, 200 steps. `stack_slide` caps Newton at 150 iterations. |
 | `cup` | Four balls (r 5 cm, 6³ cells, E 30, 100, 40, 50 kPa) dropped into an open box (18×9×18 cells of 1.5 cm, walls 2 cells, E 100 kPa). μ 0.3. Penalty 1e7. dt 5 ms, 300 steps. |
 | `drape` | 0.5 m cloth (30×30, E 100 kPa, 3 mm thick, 300 kg/m³) dropped onto a soft ball (r 9 cm, 8³ cells, E 30 kPa) on the ground. μ 0.4. No self-contact. dt 2 ms, 750 steps. |
 | `drape_pc` | The drape with a 60×60 cloth and point-based self-contact. Point radius 0.7 edge, which is 5.8 mm and also the cloth's contact thickness against the ball. Layer gaps checked for nodes more than 13 cm apart at rest. |
 | `softc` | Soft C (20×8×3 cells of 2 cm, arms 2 cells thick, gap 4 cells, E 10 kPa) lying open toward +x. Its upper arm sags onto the lower one. IMLS radius 2 cells, IMLS self-contact with exclusion radius 3 cells. μ 0.4. Penalty 1e10. dt 5 ms, 300 steps. |
 | `ribbon` | 1.2 m × 6 cm ribbon (160×8 cells of 7.5 mm, E 100 kPa, 3 mm thick, 300 kg/m³), held vertical and tilted by 0.25 rad, dropped so that it piles into folds. Point-based self-contact, radius 0.7 edge. No IMLS on the ribbon. μ 0.4. dt 2 ms, 600 steps. |
 
-Results, re-run on commit 24bbe383 with 8 threads on an Apple M5 Max:
+Results on commit 367efbbb with the `EXACTFRIC` switch added, 8 threads on an Apple M5 Max:
 
-| Name | Nodes | Newton mean (steps at the cap) | Most contacts | Self-contact: most at once, smallest layer gap | Smallest det F | Time per step | Published value, if different |
+| Name | Nodes | Newton mean, max (steps at the cap) | Most contacts | Self-contact: most at once, smallest layer gap | Smallest det F | Time per step | Fitted friction Hessian: Newton mean, max (steps at the cap), time per step |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `trampoline` | 968 | 29.1 (15 of 300) | 164 | — | 0.778 | 68 ms | 8,735 Newton iterations in all (now 8,734) |
-| `stack_hold` | 1,069 | 11.4 (0 of 200) | 212 | — | 0.960 | 19 ms | same |
-| `stack_slide` | 1,069 | 11.2 (1 of 200) | 220 | — | 0.806 | 16 ms | same |
-| `cup` | 3,799 | 20.7 (0 of 300) | 3,158 | — | 0.231 | 377 ms | Newton mean 20.8 |
-| `drape` | 1,690 | 21.7 (2 of 750) | 1,052 | — | 0.698 | 166 ms | Newton mean 21.6, 1,038 contacts |
-| `drape_pc` | 4,450 | 18.7 (5 of 750) | 4,408 | 48, 3.07 mm | 0.698 | 572 ms | 46 self-contacts, 3.09 mm, Newton mean 18.6 |
-| `softc` | 540 | 27.8 (0 of 300) | 396 | 396, −0.28 mm (3 frames below 0) | 0.643 | 55 ms | same |
-| `ribbon` | 1,449 | 21.4 (13 of 600) | 2,553 | 2,553, 0.95 mm (1 frame below 2 mm) | — (no tets) | 25 ms | same |
+| `trampoline` | 968 | 8.1, 13 (0 of 300) | 164 | — | 0.778 | 17 ms | 29.1, 100 (15), 65 ms |
+| `stack_hold` | 1,069 | 5.3, 8 (0 of 200) | 212 | — | 0.959 | 9 ms | 11.3, 37 (0), 18 ms |
+| `stack_slide` | 1,069 | 10.2, 73 (0 of 200) | 220 | — | 0.798 | 13 ms | 11.0, 68 (0), 14 ms |
+| `cup` | 3,799 | 13.4, 77 (0 of 300) | 3,162 | — | 0.230 | 255 ms | 20.7, 79 (0), 371 ms |
+| `drape` | 1,690 | 16.6, 100 (2 of 750) | 1,050 | — | 0.698 | 124 ms | 21.6, 100 (2), 162 ms |
+| `drape_pc` | 4,450 | 15.6, 100 (5 of 750) | 4,408 | 47, 3.08 mm | 0.698 | 466 ms | 18.7, 100 (5), 563 ms |
+| `softc` | 540 | 8.2, 59 (0 of 300) | 395 | 395, −0.28 mm (3 frames below 0) | 0.643 | 17 ms | 27.8, 90 (0), 54 ms |
+| `ribbon` | 1,449 | 13.1, 100 (8 of 600) | 2,554 | 2,554, 0.95 mm (1 frame below 2 mm) | — (no tets) | 15 ms | 21.4, 100 (13), 25 ms |
 
-No run inverted a tet or logged a warning. Repeating `cup` and `drape_pc` gives bit-identical results, so the small differences from the published values come from the build they were recorded with, not from run-to-run noise. The published values were recorded on 2026-12-13:
-`ribbon` and `drape_pc` on 24bbe383, the others on 8a2b050b (the IMLS edge fade) or a working tree
-on top of it. For `softc` the gap is the arm gap: the smallest height of the upper arm's lower face
-above the lower arm's upper face, measured at the nodes. It dips to −0.28 mm in 3 frames.
+No run inverted a tet or logged a warning. The two friction Hessians give the same motion: every
+recorded node coordinate agrees to the 0.01 mm of the recording, except in `drape` (0.07 mm at
+most), `ribbon` (0.9 mm) and `drape_pc` (1.1 mm), which have steps at the Newton cap. For `softc`
+the gap is the arm gap: the smallest height of the upper arm's lower face above the lower arm's
+upper face, measured at the nodes. It dips to −0.28 mm in 3 frames.
 
 ## Bunny pool (DiffIPC "Throw Bunny")
 
