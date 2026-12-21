@@ -671,6 +671,10 @@ bool RimlsMesh::ChartFrame(
 }
 
 namespace {
+// See RimlsMesh::ChartPoint.
+constexpr double kChartWellConditioned = 0.01;
+} // namespace
+namespace {
 // The columns a_i = Σ_j c_j[i] (p_j - p̄) of the affine fit of a chart frame.
 std::array<D3, 3> FrameColumns(
     Span<Real3 const> positions,
@@ -843,10 +847,9 @@ bool RimlsMesh::ChartPoint(
   for (size_t k = 0; k < vertices.size(); ++k) {
     mean += double(weights[k]) * ToD(_positions[vertices[k]]);
   }
-  double const reg = double(params.chartRegularization) * double(params.radius) * double(params.radius);
-  double c00 = reg;
+  double c00 = 0.0;
   double c01 = 0.0;
-  double c11 = reg;
+  double c11 = 0.0;
   for (size_t k = 0; k < vertices.size(); ++k) {
     D3 const d = ToD(_positions[vertices[k]]) - mean;
     double const a = Dot(t1, d);
@@ -856,6 +859,19 @@ bool RimlsMesh::ChartPoint(
     c01 += w * a * b;
     c11 += w * b * b;
   }
+  // The regularization keeps the chart from reproducing the point, by ε h² C⁻¹ Tᵀ (y - p̄), a
+  // vector that does not turn with the surface: it is only for vertices near a line. It goes
+  // smoothly to zero as the smaller eigenvalue of the moment matrix reaches
+  // kChartWellConditioned h², far below that of vertices that span a plane.
+  double const radiusSqr = double(params.radius) * double(params.radius);
+  double const halfDiff = 0.5 * (c00 - c11);
+  double const minEigenvalue = 0.5 * (c00 + c11) - std::sqrt(halfDiff * halfDiff + c01 * c01);
+  double const conditioned =
+      std::clamp(minEigenvalue / (kChartWellConditioned * radiusSqr), 0.0, 1.0);
+  double const fade = (1.0 - conditioned) * (1.0 - conditioned) * (1.0 - conditioned);
+  double const reg = double(params.chartRegularization) * radiusSqr * fade;
+  c00 += reg;
+  c11 += reg;
   double const det = c00 * c11 - c01 * c01;
   D3 const y = ToD(point) - mean;
   double const ya = Dot(t1, y);

@@ -67,8 +67,10 @@ struct RimlsParams {
   real edgeFadeBegin = 0_r;
   real edgeFadeEnd = 0_r;
   /// Regularization ε of the chart of a material point (see @ref RimlsMesh::ChartPoint): the
-  /// tangential moment matrix of its vertices gains ε h² I, which bounds its inverse where the
-  /// vertices are nearly collinear.
+  /// tangential moment matrix of its vertices gains ε h² I where the vertices are nearly
+  /// collinear, which bounds its inverse. The share goes smoothly to zero as the smaller
+  /// eigenvalue of the matrix reaches 0.01 h²: vertices that span a plane get none, so that their
+  /// chart reproduces the point exactly.
   real chartRegularization = 1e-3_r;
 };
 
@@ -287,7 +289,8 @@ class RimlsMesh {
    * reproduces the point on this surface, and moves it with the vertices on another: exactly with
    * a rigid motion of the vertices, and with an affine motion in the plane of a flat support. With
    * p̄ = Σ_j w_j p_j, T an orthonormal basis of the plane normal to m and
-   * C = Σ_j w_j Tᵀ (p_j - p̄)(p_j - p̄)ᵀ T + ε h² I (see RimlsParams::chartRegularization),
+   * C = Σ_j w_j Tᵀ (p_j - p̄)(p_j - p̄)ᵀ T, plus ε h² I where the vertices are nearly collinear
+   * (see RimlsParams::chartRegularization),
    *
    *   α_j = w_j (1 + (p_j - p̄)ᵀ T C⁻¹ Tᵀ (y - p̄)),   β = m · (y - Σ_j α_j p_j),
    *
