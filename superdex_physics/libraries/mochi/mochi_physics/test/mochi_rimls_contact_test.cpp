@@ -797,6 +797,121 @@ TEST_F(MochiRimlsSoftStackScene, StackComesToRest) {
   EXPECT_LT(minHeight, 0.107_r);
 }
 
+// A block stuck to a slab that spins freely on a frictionless plane turns with it. Recentering
+// turns the local frame of the slab with the slab at every step, and the friction anchors of the
+// block, which are points in that frame, must turn with it: left behind, they drag the block
+// across the slab by the angle of the step times their distance to the material point, which is
+// largest on an irregular mesh.
+TEST_F(MochiRimlsSoftStackScene, StuckBlockTurnsWithSpinningSlab) {
+#if !MOCHI_USE_DOUBLE_PRECISION
+  GTEST_SKIP() << "The drift of the block is below single-precision round-off.";
+#else
+  constexpr real kStep = 0.0025_r;
+  constexpr real kFriction = 0.5_r;
+  constexpr real kGravity = 9.81_r;
+  SolverParams solverParams = _scene->GetSolverParams();
+  solverParams.nonLinearSolver.maxIter = 300;
+  solverParams.nonLinearSolver.absTol = 1e-8_r;
+  _scene->SetSolverParams(solverParams, ErrorAssert{});
+  _scene->SetGravity(Real3{0_r, -kGravity, 0_r});
+
+  RigidActorParams ground;
+  ground.name = "Ground";
+  ground.shape = _scene->GetContext()->CreatePlaneShape(Real3{0_r, 1_r, 0_r}, 0_r, ErrorAssert{});
+  ground.isStatic = true;
+  ground.colliderType = ColliderType::Plane;
+  ground.contact.coulombFrictionCoefficient = 0_r;
+  _scene->CreateRigidActor(ground, ErrorAssert{});
+
+  auto createSoft = [&](Int3 cells, Real3 size, Real3 corner, real jitter, bool imls) {
+    auto&& [coordinates, connectivity] = UniformCubeTetMeshData(cells, size);
+    // Move the interior columns of nodes within the horizontal plane, the same in every layer.
+    real const cellX = size[0] / cells[0];
+    real const cellZ = size[2] / cells[2];
+    for (Real3& node : coordinates) {
+      int const i = (int)std::lround(node[0] / cellX);
+      int const k = (int)std::lround(node[2] / cellZ);
+      if (jitter == 0_r || i <= 0 || i >= cells[0] || k <= 0 || k >= cells[2]) {
+        continue;
+      }
+      unsigned hash = unsigned(i) * 73856093u ^ unsigned(k) * 19349663u;
+      hash ^= hash >> 13;
+      hash *= 0x5bd1e995u;
+      hash ^= hash >> 15;
+      node[0] += 2_r * jitter * (real(hash & 0xffff) / 65535_r - 0.5_r) * cellX;
+      node[2] += 2_r * jitter * (real((hash >> 16) & 0xffff) / 65535_r - 0.5_r) * cellZ;
+    }
+    SoftActorParams params;
+    params.name = imls ? "Slab" : "Block";
+    params.shape = _scene->GetContext()->CreateTetMeshShape(
+        Flatten(MakeSpan(coordinates)), Flatten(MakeSpan(connectivity)), ErrorAssert{});
+    params.material.density = 1000_r;
+    params.material.type = SoftMaterialType::NeoHookean;
+    params.material.neoHookean.youngsModulus = 1e6_r;
+    params.material.neoHookean.poissonRatio = 0.3_r;
+    params.worldFromLocal.SetTranslation(corner);
+    params.contact.coulombFrictionCoefficient = kFriction;
+    ExperimentalSoftActorParams experimentalParams;
+    if (imls) {
+      experimentalParams.colliderType = ColliderType::Sdf;
+    }
+    Actor* actor = CreateSoftActor(_scene, params, experimentalParams, ErrorAssert{});
+    if (imls) {
+      EnableImlsCollider(actor, ImlsColliderParams{.radius = 2.5_r * cellX}, ErrorAssert{});
+    }
+    return actor;
+  };
+  constexpr real kRadius = 0.12_r;
+  Actor* slab = createSoft(
+      Int3{16, 2, 16}, Real3{0.4_r, 0.05_r, 0.4_r}, Real3{-0.2_r, 1e-3_r, -0.2_r}, 0.3_r, true);
+  Actor* block = createSoft(
+      Int3{4, 2, 4},
+      Real3{0.06_r, 0.03_r, 0.06_r},
+      Real3{kRadius - 0.03_r, 0.052_r, -0.03_r},
+      0_r,
+      false);
+  constexpr int kSettleSteps = 40;
+  for (int i = 0; i < kSettleSteps; ++i) {
+    _scene->Step(kStep);
+  }
+
+  // Spin both about the vertical axis through the center of the slab, at half of the centripetal
+  // acceleration that friction can hold.
+  real const spin = std::sqrt(0.5_r * kFriction * kGravity / kRadius);
+  for (Actor* actor : {slab, block}) {
+    DynamicArray<Real3> const nodes = test::GetWorldNodePositions(*actor, kSpaceDim3);
+    DynamicArray<real> velocities(kSpaceDim3 * nodes.size());
+    for (int i = 0; i < isize(nodes); ++i) {
+      velocities[kSpaceDim3 * i + 0] = spin * nodes[i][2];
+      velocities[kSpaceDim3 * i + 1] = 0_r;
+      velocities[kSpaceDim3 * i + 2] = -spin * nodes[i][0];
+    }
+    actor->SetNodeVelocitiesLocal(MakeConstSpan(velocities), ErrorAssert{});
+  }
+
+  // The distance from the center of the slab to the center of the block, which a turn preserves.
+  auto distance = [&] {
+    auto centroid = [](Actor const* actor) {
+      return MochiRimlsSoftBunnyScene::Centroid(test::GetWorldNodePositions(*actor, kSpaceDim3));
+    };
+    Real3 const offset = centroid(block) - centroid(slab);
+    return std::hypot(offset[0], offset[2]);
+  };
+  // The block first moves out by the elastic stretch of its anchors under the centripetal load.
+  constexpr int kLoadSteps = 20;
+  constexpr int kNumSteps = 60;
+  real loaded = 0_r;
+  for (int i = 0; i < kNumSteps; ++i) {
+    _scene->Step(kStep);
+    if (i + 1 == kLoadSteps) {
+      loaded = distance();
+    }
+  }
+  // About 0.7 radians: anchors left behind move the block out by 0.7 mm.
+  EXPECT_NEAR(distance(), loaded, 1e-4_r);
+#endif
+}
+
 namespace {
 
 // Actors that collide with their own IMLS surface (see ImlsColliderParams::selfContact), on a
